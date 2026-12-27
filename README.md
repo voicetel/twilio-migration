@@ -45,10 +45,10 @@ create:
 | `sip-trunking` | SIP domains and their settings, credential lists with their usernames, IP access control lists with their addresses, and which lists guard a domain's calls and registrations | Lists; the emergency caller's phone number | Passwords (see above) |
 | `messaging` | Messaging Services: webhooks, send settings and the phone numbers in the sender pool | Phone numbers | Short codes, alphanumeric and channel senders, US A2P 10DLC registration |
 | `queues` | Call queues | — | Live statistics |
-| `ip-records` | IP Records | — | — |
+| `ip-records` | IP Records⁴ | — | — |
 | `connection-policies` | Connection Policies and their targets | — | — |
 | `byoc-trunks` | BYOC trunks, and the trunk that each SIP domain uses | Connection Policies, SIP domains | — |
-| `source-ip-mappings` | Source IP Mappings | IP Records, SIP domains | — |
+| `source-ip-mappings` | Source IP Mappings⁴ | IP Records, SIP domains | — |
 | `inbound-regions` | The inbound processing region of phone numbers and SIP domains | — | Regions of Elastic SIP trunks: VoiceML has no counterpart |
 | `dialing-permissions` | The low-risk, high-risk special and toll-fraud flags of each country, and the inheritance setting¹ | — | Countries that VoiceML does not list |
 | `recording-configurations` | Voice v2 recording configurations | — | The account's default configuration, configurations without a unique name, and names starting with `default`, which VoiceML reserves |
@@ -63,7 +63,10 @@ numbers are read in; the item says so. The toll-fraud flag is stored but not
 enforced on calls, and `+1 900` numbers stay refused.<br>
 ² Not for conversations over SMS; see [below](#conversations-over-sms-keep-their-history-on-twilio).<br>
 ³ Twilio has withdrawn AI Assistants. When its API is not served, the migrator
-reports one skipped item.
+reports one skipped item.<br>
+⁴ VoiceML 0.9.22 refuses every new IP Record (HTTP 403, code 20003), whatever the
+address. Records it already has are matched and their mappings copied; the others,
+and the mappings that need them, are reported as failed.
 
 Outgoing caller IDs cannot be migrated: both APIs create them only by validating
 the number, so each has to be verified again on VoiceML.

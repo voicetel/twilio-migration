@@ -427,3 +427,28 @@ func TestMigrateIPRecords_PrefixLengthTellsRecordsApart(t *testing.T) {
 		t.Errorf("created=%+v", dst.created)
 	}
 }
+
+// VoiceML refuses every new record; the reader has to learn that it is not
+// about this address, before the run and after it.
+func TestMigrateIPRecords_SaysThatVoiceMLRefusesNewRecords(t *testing.T) {
+	src := fakeIPRecordSource{records: []twvoice.VoiceV1IpRecord{{IpAddress: strp("203.0.113.7")}}}
+	refused := &voiceml.APIError{StatusCode: http.StatusForbidden, Code: 20003, Message: "Not authorized to claim the specified IP address or CIDR block"}
+	other := &voiceml.APIError{StatusCode: http.StatusForbidden, Code: 20403, Message: "forbidden"}
+	for _, tc := range []struct {
+		name string
+		err  error
+		opts Options
+		want ItemResult
+	}{
+		{"dry run", nil, Options{DryRun: true}, ItemResult{"203.0.113.7", StatusPlanned, ipRecordRefusalNote}},
+		{"refused", refused, Options{}, ItemResult{"203.0.113.7", StatusFailed, refused.Error() + "; " + ipRecordRefusalNote}},
+		{"refused for another reason", other, Options{}, ItemResult{"203.0.113.7", StatusFailed, other.Error()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := migrateIPRecords(context.Background(), src, &fakeIPRecordDest{createErr: tc.err}, tc.opts)
+			if err != nil || !slices.Equal(res.Items, []ItemResult{tc.want}) {
+				t.Errorf("items=%+v err=%v, want %+v", res.Items, err, tc.want)
+			}
+		})
+	}
+}

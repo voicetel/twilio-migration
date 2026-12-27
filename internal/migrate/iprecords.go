@@ -2,7 +2,9 @@ package migrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 
@@ -99,6 +101,10 @@ func ipRange(addr string, prefixLength int) string {
 // IPRecords migrates Voice v1 IP Records (standalone allowed source IPs).
 // Idempotent by IP address and prefix length across every destination page.
 //
+// VoiceML 0.9.22 has no way to allocate addresses to an account and refuses
+// every new record with 403 code 20003, so only records it already has count as
+// migrated. The create is sent all the same, to work once VoiceML accepts it.
+//
 // Copied: IpAddress, FriendlyName and CidrPrefixLength (when > 0; omitted
 // otherwise so the destination's default full-host /32 prefix applies, matching
 // Twilio's default of 32). Twilio fields with no destination: AccountSid,
@@ -147,6 +153,7 @@ func migrateIPRecords(ctx context.Context, src ipRecordSource, dst ipRecordDest,
 			item.Detail = "already present on VoiceML"
 		case opts.DryRun:
 			item.Status = StatusPlanned
+			item.Detail = ipRecordRefusalNote
 		default:
 			params := voiceml.CreateVoiceV1IpRecordParams{
 				IpAddress:    addr,
@@ -158,7 +165,7 @@ func migrateIPRecords(ctx context.Context, src ipRecordSource, dst ipRecordDest,
 			}
 			if _, cErr := dst.CreateIpRecord(ctx, params); cErr != nil {
 				item.Status = StatusFailed
-				item.Detail = cErr.Error()
+				item.Detail = ipRecordErrorDetail(cErr)
 			} else {
 				item.Status = StatusCreated
 			}
@@ -168,4 +175,19 @@ func migrateIPRecords(ctx context.Context, src ipRecordSource, dst ipRecordDest,
 	}
 
 	return res, nil
+}
+
+// ipRecordRefusalNote says what to expect of a new IP record.
+const ipRecordRefusalNote = "VoiceML does not accept new IP records at present, whatever the address; nothing is wrong with the Twilio account"
+
+// codeIPNotClaimable is VoiceML's error code for an IP address or CIDR block
+// that the account may not claim.
+const codeIPNotClaimable = 20003
+
+func ipRecordErrorDetail(err error) string {
+	var apiErr *voiceml.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && apiErr.Code == codeIPNotClaimable {
+		return err.Error() + "; " + ipRecordRefusalNote
+	}
+	return err.Error()
 }

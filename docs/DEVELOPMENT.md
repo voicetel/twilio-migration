@@ -57,7 +57,7 @@ lists the fields and what is left out, with the reason.
 | `sip-trunking` | `sip.go`, `domainname.go`, `password.go` | domain name, list name, username, IP address | `voiceMLDomainName` translates domain names; lists and mappings are bridged by the list's SID, which is also the mapping's SID on both platforms |
 | `messaging` | `messaging.go` | friendly name; pool entries by number | the pool of a service that exists is completed too |
 | `queues` | `queues.go` | friendly name | |
-| `ip-records` | `iprecords.go` | IP address | home of `listAllVoiceV1`, which reads all pages of a Voice v1 list |
+| `ip-records` | `iprecords.go` | IP address and prefix length | VoiceML 0.9.22 refuses every create with 403/20003; home of `listAllVoiceV1`, which reads all pages of a Voice v1 list |
 | `connection-policies` | `connectionpolicies.go` | friendly name; targets by SIP URI | |
 | `byoc-trunks` | `byoctrunks.go` | friendly name | sets each SIP domain's `ByocTrunkSid` afterwards, since domains are created before trunks; home of `bridgedSID` |
 | `source-ip-mappings` | `sourceipmappings.go` | IP record and domain | |
