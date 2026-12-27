@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	twapi "github.com/twilio/twilio-go/rest/api/v2010"
@@ -44,7 +45,10 @@ type byocDomainDest interface {
 // domain name, since the source SIDs are meaningless on VoiceML). After the
 // trunks exist, each migrated SIP domain whose Twilio counterpart names a BYOC
 // trunk gets that trunk's VoiceML SID via SIP.Domains.Update. Must therefore
-// run after connection-policies (G2) and sip-trunking.
+// run after connection-policies and sip-trunking.
+//
+// A trunk whose name another has, on either side, is reported as failed, and so
+// are the links of domains to it.
 type ByocTrunks struct{}
 
 // Name implements Migrator.
@@ -67,13 +71,12 @@ func migrateByocTrunks(ctx context.Context, src byocTrunkSource, domainSrc byocD
 	if err != nil {
 		return res, fmt.Errorf("list VoiceML BYOC trunks: %w", err)
 	}
-	have := make(map[string]bool, len(existingTrunks))
-	newTrunkSIDByName := make(map[string]string, len(existingTrunks))
+	have := make(map[string]string, len(existingTrunks))
 	for _, t := range existingTrunks {
-		name := deref(t.FriendlyName)
-		have[name] = true
-		newTrunkSIDByName[name] = deref(t.Sid)
+		have[voiceMLTrunkName(t)] = deref(t.Sid)
 	}
+	shared := sharedNames(trunks, twilioTrunkName)
+	sharedOnVoiceML := sharedNames(existingTrunks, voiceMLTrunkName)
 
 	newPolicySIDByOldSID, err := byocConnectionPolicySIDMap(ctx, src, dst)
 	if err != nil {
@@ -84,53 +87,34 @@ func migrateByocTrunks(ctx context.Context, src byocTrunkSource, domainSrc byocD
 		return res, err
 	}
 
+	// The trunks that domains can be linked to; "" when a dry run plans one.
+	newTrunkSIDByName := make(map[string]string, len(trunks))
 	for _, t := range trunks {
 		name := deref(t.FriendlyName)
+		params, refErr := byocTrunkParams(t, newPolicySIDByOldSID, newDomainSIDByOldSID, opts)
 		item := ItemResult{ID: name}
 
 		switch {
 		case name == "":
 			item.Status = StatusFailed
 			item.Detail = "source BYOC trunk has no friendly_name"
-		case have[name]:
+		case shared[name]:
+			item.Status = StatusFailed
+			item.Detail = sharedNameDetail
+		case sharedOnVoiceML[name]:
+			item.Status = StatusFailed
+			item.Detail = sharedOnVoiceMLDetail
+		case hasKey(have, name):
 			item.Status = StatusSkipped
 			item.Detail = "already present on VoiceML"
+			newTrunkSIDByName[name] = have[name]
+		case refErr != nil:
+			item.Status = StatusFailed
+			item.Detail = refErr.Error()
 		case opts.DryRun:
 			item.Status = StatusPlanned
+			newTrunkSIDByName[name] = ""
 		default:
-			params := voiceml.CreateVoiceV1ByocTrunkParams{
-				FriendlyName:         t.FriendlyName,
-				VoiceURL:             t.VoiceUrl,
-				VoiceMethod:          t.VoiceMethod,
-				VoiceFallbackURL:     t.VoiceFallbackUrl,
-				VoiceFallbackMethod:  t.VoiceFallbackMethod,
-				StatusCallbackURL:    t.StatusCallbackUrl,
-				StatusCallbackMethod: t.StatusCallbackMethod,
-				CnamLookupEnabled:    t.CnamLookupEnabled,
-			}
-
-			if oldSID := deref(t.ConnectionPolicySid); oldSID != "" {
-				newSID, ok := newPolicySIDByOldSID[oldSID]
-				if !ok {
-					item.Status = StatusFailed
-					item.Detail = "no migrated connection policy for source SID " + oldSID
-					res.Items = append(res.Items, item)
-					continue
-				}
-				params.ConnectionPolicySid = &newSID
-			}
-
-			if oldSID := deref(t.FromDomainSid); oldSID != "" {
-				newSID, ok := newDomainSIDByOldSID[oldSID]
-				if !ok {
-					item.Status = StatusFailed
-					item.Detail = "no migrated SIP domain for source SID " + oldSID
-					res.Items = append(res.Items, item)
-					continue
-				}
-				params.FromDomainSid = &newSID
-			}
-
 			if created, cErr := dst.CreateByocTrunk(ctx, params); cErr != nil {
 				item.Status = StatusFailed
 				item.Detail = cErr.Error()
@@ -148,6 +132,50 @@ func migrateByocTrunks(ctx context.Context, src byocTrunkSource, domainSrc byocD
 	}
 
 	return res, nil
+}
+
+func hasKey(m map[string]string, key string) bool {
+	_, ok := m[key]
+	return ok
+}
+
+func twilioTrunkName(t twvoice.VoiceV1ByocTrunk) string { return deref(t.FriendlyName) }
+
+func voiceMLTrunkName(t voiceml.VoiceV1ByocTrunk) string { return deref(t.FriendlyName) }
+
+// byocTrunkParams maps a Twilio trunk onto VoiceML's create body, re-pointing
+// its policy and domain. An error says which of them has no counterpart.
+func byocTrunkParams(t twvoice.VoiceV1ByocTrunk, policies, domains map[string]string, opts Options) (voiceml.CreateVoiceV1ByocTrunkParams, error) {
+	policy, policyErr := bridgedSID(policies, "connection policy", t.ConnectionPolicySid, opts)
+	domain, domainErr := bridgedSID(domains, "SIP domain", t.FromDomainSid, opts)
+	return voiceml.CreateVoiceV1ByocTrunkParams{
+		FriendlyName:         t.FriendlyName,
+		VoiceURL:             t.VoiceUrl,
+		VoiceMethod:          t.VoiceMethod,
+		VoiceFallbackURL:     t.VoiceFallbackUrl,
+		VoiceFallbackMethod:  t.VoiceFallbackMethod,
+		StatusCallbackURL:    t.StatusCallbackUrl,
+		StatusCallbackMethod: t.StatusCallbackMethod,
+		CnamLookupEnabled:    t.CnamLookupEnabled,
+		ConnectionPolicySid:  nonEmpty(&policy),
+		FromDomainSid:        nonEmpty(&domain),
+	}, errors.Join(policyErr, domainErr)
+}
+
+// bridgedSID looks up the VoiceML SID for a reference to something on Twilio.
+// An unset reference gives "". The bridge has no entry for what cannot be
+// matched, and "" for what is only yet to be migrated, which is good enough for
+// a dry run: a full run migrates it first.
+func bridgedSID(bridge map[string]string, what string, oldSID *string, opts Options) (string, error) {
+	old := deref(oldSID)
+	if old == "" {
+		return "", nil
+	}
+	newSID, ok := bridge[old]
+	if !ok || newSID == "" && !opts.DryRun {
+		return "", fmt.Errorf("no migrated %s for source SID %s", what, old)
+	}
+	return newSID, nil
 }
 
 // linkDomainTrunks sets each migrated SIP domain's ByocTrunkSid from the trunk
@@ -184,37 +212,28 @@ func linkDomainTrunks(ctx context.Context, domainSrc byocDomainSource, domainDst
 			id = "domain " + domainName + " -> trunk " + oldTrunkSID
 		}
 
+		item := ItemResult{ID: id}
+		newTrunkSID, trunkOK := newTrunkSIDByName[trunkName]
 		domain, domainOK := domainByName[domainName]
 		switch {
-		case !domainOK:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: "domain not present on VoiceML"})
-			continue
 		case trunkName == "":
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: "no Twilio BYOC trunk for source SID " + oldTrunkSID})
-			continue
-		}
-		newTrunkSID, trunkOK := newTrunkSIDByName[trunkName]
-		if !trunkOK {
-			if opts.DryRun {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
-				continue
+			item.Status, item.Detail = StatusFailed, "no Twilio BYOC trunk for source SID "+oldTrunkSID
+		case !trunkOK:
+			item.Status, item.Detail = StatusFailed, "no migrated BYOC trunk named "+trunkName
+		case !domainOK && !opts.DryRun:
+			item.Status, item.Detail = StatusFailed, "domain is not on VoiceML; migrate sip-trunking first"
+		case newTrunkSID != "" && deref(domain.ByocTrunkSid) == newTrunkSID:
+			item.Status, item.Detail = StatusSkipped, "already set"
+		case opts.DryRun:
+			item.Status = StatusPlanned
+		default:
+			if _, uErr := domainDst.Update(ctx, deref(domain.Sid), voiceml.UpdateSIPDomainParams{ByocTrunkSid: &newTrunkSID}); uErr != nil {
+				item.Status, item.Detail = StatusFailed, uErr.Error()
+			} else {
+				item.Status = StatusCreated
 			}
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: "no migrated BYOC trunk named " + trunkName})
-			continue
 		}
-		if deref(domain.ByocTrunkSid) == newTrunkSID {
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: "already set"})
-			continue
-		}
-		if opts.DryRun {
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
-			continue
-		}
-		if _, uErr := domainDst.Update(ctx, deref(domain.Sid), voiceml.UpdateSIPDomainParams{ByocTrunkSid: &newTrunkSID}); uErr != nil {
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: uErr.Error()})
-		} else {
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusCreated})
-		}
+		res.Items = append(res.Items, item)
 	}
 	return nil
 }
@@ -255,7 +274,8 @@ func allByocDomains(ctx context.Context, dst byocDomainDest, params voiceml.List
 }
 
 // byocConnectionPolicySIDMap resolves old (Twilio) connection policy SIDs to
-// new (VoiceML) ones by bridging through the friendly name they share.
+// new (VoiceML) ones by bridging through the friendly name they share. See
+// bridgedSID for what the map says about the others.
 func byocConnectionPolicySIDMap(ctx context.Context, src byocTrunkSource, dst byocTrunkDest) (map[string]string, error) {
 	twilioPolicies, err := src.ListConnectionPolicy(&twvoice.ListConnectionPolicyParams{})
 	if err != nil {
@@ -272,16 +292,19 @@ func byocConnectionPolicySIDMap(ctx context.Context, src byocTrunkSource, dst by
 	}
 
 	newSIDByOldSID := make(map[string]string, len(twilioPolicies))
+	shared := sharedNames(twilioPolicies, twilioPolicyName)
+	sharedOnVoiceML := sharedNames(voicemlPolicies, voiceMLPolicyName)
 	for _, p := range twilioPolicies {
-		if newSID, ok := newSIDByName[deref(p.FriendlyName)]; ok {
-			newSIDByOldSID[deref(p.Sid)] = newSID
+		if name := twilioPolicyName(p); name != "" && !shared[name] && !sharedOnVoiceML[name] {
+			newSIDByOldSID[deref(p.Sid)] = newSIDByName[name]
 		}
 	}
 	return newSIDByOldSID, nil
 }
 
 // byocDomainSIDMap resolves old (Twilio) SIP domain SIDs to new (VoiceML)
-// ones by bridging through the translated domain name they share.
+// ones by bridging through the translated domain name they share. See
+// bridgedSID for what the map says about the others.
 func byocDomainSIDMap(ctx context.Context, src byocDomainSource, dst byocDomainDest) (map[string]string, error) {
 	twilioDomains, err := src.ListSipDomain(&twapi.ListSipDomainParams{})
 	if err != nil {
@@ -299,9 +322,7 @@ func byocDomainSIDMap(ctx context.Context, src byocDomainSource, dst byocDomainD
 
 	newSIDByOldSID := make(map[string]string, len(twilioDomains))
 	for _, d := range twilioDomains {
-		if newSID, ok := newSIDByName[voiceMLDomainName(deref(d.DomainName))]; ok {
-			newSIDByOldSID[deref(d.Sid)] = newSID
-		}
+		newSIDByOldSID[deref(d.Sid)] = newSIDByName[voiceMLDomainName(deref(d.DomainName))]
 	}
 	return newSIDByOldSID, nil
 }
