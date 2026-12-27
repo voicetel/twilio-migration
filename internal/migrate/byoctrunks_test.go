@@ -268,33 +268,6 @@ func TestByocTrunksName(t *testing.T) {
 	}
 }
 
-func TestNextVoiceV1Page(t *testing.T) {
-	cases := []struct {
-		name    string
-		meta    voiceml.VoiceV1Meta
-		wantOK  bool
-		wantTok string
-		wantErr bool
-	}{
-		{"nil", voiceml.VoiceV1Meta{}, false, "", false},
-		{"empty", voiceml.VoiceV1Meta{NextPageURL: strp("")}, false, "", false},
-		{"token", voiceml.VoiceV1Meta{NextPageURL: strp("https://x/v1/ByocTrunks?PageToken=p2")}, true, "p2", false},
-		{"bad url", voiceml.VoiceV1Meta{NextPageURL: strp("://bad")}, false, "", true},
-		{"no token", voiceml.VoiceV1Meta{NextPageURL: strp("https://x/v1/ByocTrunks?Page=1")}, false, "", true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			p, ok, err := nextVoiceV1Page(tc.meta)
-			if (err != nil) != tc.wantErr || ok != tc.wantOK {
-				t.Fatalf("ok=%v err=%v", ok, err)
-			}
-			if ok && (p.PageToken == nil || *p.PageToken != tc.wantTok) {
-				t.Errorf("params=%+v want token %q", p, tc.wantTok)
-			}
-		})
-	}
-}
-
 func TestAllByocTrunks_PaginationAndBadNextPage(t *testing.T) {
 	dst := &fakeByocTrunkDest{
 		existingTrunks: []voiceml.VoiceV1ByocTrunk{{FriendlyName: strp("One")}},
@@ -486,5 +459,21 @@ func TestAllByocDomains_Pages(t *testing.T) {
 	got, err := allByocDomains(context.Background(), client.SIP.Domains, voiceml.ListSIPParams{})
 	if err != nil || len(got) != 2 {
 		t.Errorf("got=%+v err=%v", got, err)
+	}
+}
+
+func TestMigrateByocTrunks_DryRunPlansDomainLinkForPlannedTrunk(t *testing.T) {
+	src := fakeByocTrunkSource{trunks: []twvoice.VoiceV1ByocTrunk{{Sid: strp("BYold"), FriendlyName: strp("Carrier"), FromDomainSid: strp("SDold")}}}
+	domainSrc := fakeByocDomainSource{domains: []twapi.ApiV2010SipDomain{{
+		Sid: strp("SDold"), DomainName: strp("acme.sip.twilio.com"), ByocTrunkSid: strp("BYold"),
+	}}}
+	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}}
+
+	res, err := migrateByocTrunks(context.Background(), src, domainSrc, &fakeByocTrunkDest{}, domainDst, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.HasFailures() || res.Count(StatusPlanned) != 2 || len(domainDst.updatedDomains) != 0 {
+		t.Errorf("result=%+v updates=%v", res, domainDst.updatedDomains)
 	}
 }

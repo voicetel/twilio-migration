@@ -3,7 +3,6 @@ package migrate
 import (
 	"context"
 	"fmt"
-	"net/url"
 
 	twapi "github.com/twilio/twilio-go/rest/api/v2010"
 	twvoice "github.com/twilio/twilio-go/rest/voice/v1"
@@ -196,6 +195,10 @@ func linkDomainTrunks(ctx context.Context, domainSrc byocDomainSource, domainDst
 		}
 		newTrunkSID, trunkOK := newTrunkSIDByName[trunkName]
 		if !trunkOK {
+			if opts.DryRun {
+				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
+				continue
+			}
 			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: "no migrated BYOC trunk named " + trunkName})
 			continue
 		}
@@ -216,67 +219,24 @@ func linkDomainTrunks(ctx context.Context, domainSrc byocDomainSource, domainDst
 	return nil
 }
 
-// nextVoiceV1Page extracts the PageToken cursor from a /v1 list's
-// meta.next_page_url.
-func nextVoiceV1Page(meta voiceml.VoiceV1Meta) (voiceml.V1PageParams, bool, error) {
-	if meta.NextPageURL == nil || *meta.NextPageURL == "" {
-		return voiceml.V1PageParams{}, false, nil
-	}
-	u, err := url.Parse(*meta.NextPageURL)
-	if err != nil {
-		return voiceml.V1PageParams{}, false, err
-	}
-	token := u.Query().Get("PageToken")
-	if token == "" {
-		return voiceml.V1PageParams{}, false, fmt.Errorf("next page URL %q has no PageToken", *meta.NextPageURL)
-	}
-	return voiceml.V1PageParams{PageToken: &token}, true, nil
-}
-
-func listVoiceV1Pages[P any, T any](
-	fetch func(params voiceml.V1PageParams) (P, error),
-	meta func(P) voiceml.VoiceV1Meta,
-	items func(P) []T,
-) ([]T, error) {
-	var out []T
-	params := voiceml.V1PageParams{}
-	for {
-		page, err := fetch(params)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, items(page)...)
-		next, ok, err := nextVoiceV1Page(meta(page))
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return out, nil
-		}
-		params = next
-	}
-}
-
 func allByocTrunks(ctx context.Context, dst byocTrunkDest) ([]voiceml.VoiceV1ByocTrunk, error) {
-	return listVoiceV1Pages(
-		func(params voiceml.V1PageParams) (*voiceml.VoiceV1ByocTrunkList, error) {
-			return dst.ListByocTrunks(ctx, params)
-		},
-		func(page *voiceml.VoiceV1ByocTrunkList) voiceml.VoiceV1Meta { return page.Meta },
-		func(page *voiceml.VoiceV1ByocTrunkList) []voiceml.VoiceV1ByocTrunk { return page.ByocTrunks },
-	)
+	return listAllVoiceV1(ctx, func(ctx context.Context, params voiceml.V1PageParams) ([]voiceml.VoiceV1ByocTrunk, voiceml.VoiceV1Meta, error) {
+		page, err := dst.ListByocTrunks(ctx, params)
+		if err != nil {
+			return nil, voiceml.VoiceV1Meta{}, err
+		}
+		return page.ByocTrunks, page.Meta, nil
+	})
 }
 
 func allByocConnectionPolicies(ctx context.Context, dst byocTrunkDest) ([]voiceml.VoiceV1ConnectionPolicy, error) {
-	return listVoiceV1Pages(
-		func(params voiceml.V1PageParams) (*voiceml.VoiceV1ConnectionPolicyList, error) {
-			return dst.ListConnectionPolicies(ctx, params)
-		},
-		func(page *voiceml.VoiceV1ConnectionPolicyList) voiceml.VoiceV1Meta { return page.Meta },
-		func(page *voiceml.VoiceV1ConnectionPolicyList) []voiceml.VoiceV1ConnectionPolicy {
-			return page.ConnectionPolicies
-		},
-	)
+	return listAllVoiceV1(ctx, func(ctx context.Context, params voiceml.V1PageParams) ([]voiceml.VoiceV1ConnectionPolicy, voiceml.VoiceV1Meta, error) {
+		page, err := dst.ListConnectionPolicies(ctx, params)
+		if err != nil {
+			return nil, voiceml.VoiceV1Meta{}, err
+		}
+		return page.ConnectionPolicies, page.Meta, nil
+	})
 }
 
 type byocDomainIterator interface {

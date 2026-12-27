@@ -182,25 +182,21 @@ func sourceDomainBridge(ctx context.Context, src byocDomainSource, dst byocDomai
 }
 
 func allSourceIPMappings(ctx context.Context, dst sourceIPMappingDest) ([]voiceml.VoiceV1SourceIpMapping, error) {
-	return listVoiceV1Pages(
-		func(params voiceml.V1PageParams) (*voiceml.VoiceV1SourceIpMappingList, error) {
-			return dst.ListSourceIpMappings(ctx, params)
-		},
-		func(page *voiceml.VoiceV1SourceIpMappingList) voiceml.VoiceV1Meta { return page.Meta },
-		func(page *voiceml.VoiceV1SourceIpMappingList) []voiceml.VoiceV1SourceIpMapping {
-			return page.SourceIpMappings
-		},
-	)
+	return listAllVoiceV1(ctx, func(ctx context.Context, params voiceml.V1PageParams) ([]voiceml.VoiceV1SourceIpMapping, voiceml.VoiceV1Meta, error) {
+		page, err := dst.ListSourceIpMappings(ctx, params)
+		if err != nil {
+			return nil, voiceml.VoiceV1Meta{}, err
+		}
+		return page.SourceIpMappings, page.Meta, nil
+	})
 }
 
 func allSourceIPMappingIPRecords(ctx context.Context, dst sourceIPMappingDest) ([]voiceml.VoiceV1IpRecord, error) {
-	return listVoiceV1Pages(
-		func(params voiceml.V1PageParams) (*voiceml.VoiceV1IpRecordList, error) {
-			return dst.ListIpRecords(ctx, params)
-		},
-		func(page *voiceml.VoiceV1IpRecordList) voiceml.VoiceV1Meta { return page.Meta },
-		func(page *voiceml.VoiceV1IpRecordList) []voiceml.VoiceV1IpRecord {
-			return page.IpRecords
-		},
-	)
+	return listAllVoiceV1(ctx, func(ctx context.Context, params voiceml.V1PageParams) ([]voiceml.VoiceV1IpRecord, voiceml.VoiceV1Meta, error) {
+		page, err := dst.ListIpRecords(ctx, params)
+		if err != nil {
+			return nil, voiceml.VoiceV1Meta{}, err
+		}
+		return page.IpRecords, page.Meta, nil
+	})
 }
