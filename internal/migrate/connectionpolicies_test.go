@@ -557,6 +557,35 @@ func TestMigrateConnectionPolicies_EmptyName(t *testing.T) {
 	}
 }
 
+func TestMigrateConnectionPolicies_SharedNames(t *testing.T) {
+	src := &fakeConnPolicySource{
+		policies: []twvoice.VoiceV1ConnectionPolicy{
+			{Sid: strp("NY1"), FriendlyName: strp("Twin")}, {Sid: strp("NY2"), FriendlyName: strp("Twin")}, {Sid: strp("NY3"), FriendlyName: strp("Copied")},
+		},
+		targets: map[string][]twvoice.VoiceV1ConnectionPolicyTarget{
+			"NY1": {{Target: strp("sip:one")}}, "NY2": {{Target: strp("sip:two")}}, "NY3": {{Target: strp("sip:three")}},
+		},
+	}
+	dst := &fakeConnPolicyDest{existing: []voiceml.VoiceV1ConnectionPolicy{
+		{Sid: strp("NYa"), FriendlyName: strp("Copied")}, {Sid: strp("NYb"), FriendlyName: strp("Copied")},
+	}}
+
+	res, err := migrateConnectionPolicies(context.Background(), src, dst, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusFailed) != 3 || len(res.Items) != 3 {
+		t.Errorf("every policy should fail, without targets: %+v", res.Items)
+	}
+	if res.Items[0].Detail != sharedNameDetail || res.Items[1].Detail != sharedNameDetail {
+		t.Errorf("details: %+v", res.Items)
+	}
+	wantItem(t, res, "Copied", StatusFailed, sharedOnVoiceMLDetail)
+	if len(dst.created) != 0 || len(dst.createdTargets) != 0 {
+		t.Errorf("created=%v targets=%+v", dst.created, dst.createdTargets)
+	}
+}
+
 func TestMigrateConnectionPolicies_CreateError(t *testing.T) {
 	src := &fakeConnPolicySource{
 		policies: []twvoice.VoiceV1ConnectionPolicy{{Sid: strp("NY1"), FriendlyName: strp("Primary")}},

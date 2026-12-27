@@ -212,6 +212,10 @@ func TestMigratePhoneNumbers_CarriesSMSAndStatusCallback(t *testing.T) {
 func TestMigratePhoneNumbers_LeavesEmptyValuesOut(t *testing.T) {
 	src := fakePhoneSource{nums: []twapi.ApiV2010IncomingPhoneNumber{{
 		PhoneNumber:         strp("+12025550100"),
+		VoiceUrl:            strp(""),
+		VoiceMethod:         strp(""),
+		VoiceFallbackUrl:    strp(""),
+		VoiceFallbackMethod: strp(""),
 		SmsUrl:              strp(""),
 		StatusCallback:      strp(""),
 		VoiceApplicationSid: strp(""),
@@ -224,6 +228,9 @@ func TestMigratePhoneNumbers_LeavesEmptyValuesOut(t *testing.T) {
 	}
 
 	got := dst.created[0]
+	if got.VoiceURL != nil || got.VoiceMethod != nil || got.VoiceFallbackURL != nil || got.VoiceFallbackMethod != nil {
+		t.Errorf("empty voice values were sent: %+v", got)
+	}
 	if got.SmsURL != nil || got.StatusCallback != nil || got.VoiceApplicationSid != nil || got.SmsApplicationSid != nil {
 		t.Errorf("empty values were sent: %+v", got)
 	}
@@ -265,34 +272,59 @@ func TestMigratePhoneNumbers_RemapsApplicationBindings(t *testing.T) {
 	}
 }
 
-func TestMigratePhoneNumbers_UnresolvedBindingCreatesUnbound(t *testing.T) {
-	cases := []struct {
-		name string
-		num  twapi.ApiV2010IncomingPhoneNumber
-		want string
+func TestMigratePhoneNumbers_UnresolvedBindingIsNotCreated(t *testing.T) {
+	appSrc := fakeAppSource{apps: []twapi.ApiV2010Application{
+		{Sid: strp("AP1"), FriendlyName: strp("Shared")},
+		{Sid: strp("AP2"), FriendlyName: strp("Shared")},
+		{Sid: strp("AP3"), FriendlyName: strp("Twice on VoiceML")},
+		{Sid: strp("AP4"), FriendlyName: strp("New")},
+		{Sid: strp("AP5")},
+		{Sid: strp("AP6"), FriendlyName: strp("Fine")},
+	}}
+	appDst := &fakeAppDest{existing: []voiceml.Application{
+		{Sid: strp("APx"), FriendlyName: strp("Shared")},
+		{Sid: strp("APy"), FriendlyName: strp("Twice on VoiceML")},
+		{Sid: strp("APz"), FriendlyName: strp("Twice on VoiceML")},
+		{Sid: strp("APfine"), FriendlyName: strp("Fine")},
+	}}
+	for name, tc := range map[string]struct {
+		voice, sms string
+		dryRun     ItemStatus
+		want       []string
 	}{
-		{"voice", twapi.ApiV2010IncomingPhoneNumber{PhoneNumber: strp("+12025550100"), VoiceApplicationSid: strp("APgone")}, "voice application APgone"},
-		{"sms", twapi.ApiV2010IncomingPhoneNumber{PhoneNumber: strp("+12025550100"), SmsApplicationSid: strp("APgone")}, "SMS application APgone"},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dst := &fakePhoneDest{}
-			src := fakePhoneSource{nums: []twapi.ApiV2010IncomingPhoneNumber{tc.num}}
-
-			res, err := migratePhoneNumbers(context.Background(), src, dst, fakeAppSource{}, &fakeAppDest{}, Options{})
-			if err != nil {
-				t.Fatalf("migrate: %v", err)
-			}
-
-			if res.Count(StatusCreated) != 1 || len(dst.created) != 1 {
-				t.Fatalf("result=%+v created=%+v", res, dst.created)
-			}
-			if dst.created[0].VoiceApplicationSid != nil || dst.created[0].SmsApplicationSid != nil {
-				t.Errorf("unresolved binding was sent: %+v", dst.created[0])
-			}
-			if !strings.Contains(res.Items[0].Detail, tc.want) || !strings.Contains(res.Items[0].Detail, "created without") {
-				t.Errorf("detail=%q want %q and omitted-binding note", res.Items[0].Detail, tc.want)
+		"not on Twilio":           {voice: "APgone", dryRun: StatusFailed, want: []string{"voice application APgone is not in the Twilio account"}},
+		"shared on Twilio":        {voice: "AP2", dryRun: StatusFailed, want: []string{"voice application AP2", `shares its name "Shared"`}},
+		"shared on VoiceML":       {sms: "AP3", dryRun: StatusFailed, want: []string{"SMS application AP3", `shares its name "Twice on VoiceML"`}},
+		"unnamed":                 {sms: "AP5", dryRun: StatusFailed, want: []string{"has no friendly name"}},
+		"not migrated yet":        {voice: "AP4", dryRun: StatusPlanned, want: []string{"voice application AP4 (New) is not on VoiceML; migrate applications first"}},
+		"one resolved, one not":   {voice: "AP6", sms: "APgone", dryRun: StatusFailed, want: []string{"SMS application APgone"}},
+		"one to migrate, one bad": {voice: "AP4", sms: "AP1", dryRun: StatusFailed, want: []string{"AP4 (New)", "SMS application AP1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			src := fakePhoneSource{nums: []twapi.ApiV2010IncomingPhoneNumber{{
+				PhoneNumber: strp("+12025550100"), VoiceApplicationSid: &tc.voice, SmsApplicationSid: &tc.sms,
+			}}}
+			for _, dryRun := range []bool{false, true} {
+				wantStatus := StatusFailed
+				if dryRun {
+					wantStatus = tc.dryRun
+				}
+				dst := &fakePhoneDest{}
+				res, err := migratePhoneNumbers(context.Background(), src, dst, appSrc, appDst, Options{DryRun: dryRun})
+				if err != nil {
+					t.Fatalf("migrate: %v", err)
+				}
+				if len(dst.created) != 0 {
+					t.Errorf("dry run %v: created %+v", dryRun, dst.created)
+				}
+				if res.Items[0].Status != wantStatus {
+					t.Errorf("dry run %v: status=%s want %s", dryRun, res.Items[0].Status, wantStatus)
+				}
+				for _, want := range tc.want {
+					if !strings.Contains(res.Items[0].Detail, want) {
+						t.Errorf("dry run %v: detail=%q want %q in it", dryRun, res.Items[0].Detail, want)
+					}
+				}
 			}
 		})
 	}
@@ -313,16 +345,6 @@ func TestMigratePhoneNumbers_ApplicationLookupErrors(t *testing.T) {
 
 func TestMigratePhoneNumbers_NoApplicationLookupWhenNotNeeded(t *testing.T) {
 	bound := twapi.ApiV2010IncomingPhoneNumber{PhoneNumber: strp("+12025550100"), VoiceApplicationSid: strp("AP1")}
-
-	t.Run("dry run", func(t *testing.T) {
-		apps := &recordingAppDest{}
-		src := fakePhoneSource{nums: []twapi.ApiV2010IncomingPhoneNumber{bound}}
-
-		res, err := migratePhoneNumbers(context.Background(), src, &fakePhoneDest{}, fakeAppSource{}, apps, Options{DryRun: true})
-		if err != nil || res.Count(StatusPlanned) != 1 || apps.calls != 0 {
-			t.Errorf("err=%v result=%+v lookups=%d", err, res, apps.calls)
-		}
-	})
 
 	t.Run("already on VoiceML", func(t *testing.T) {
 		apps := &recordingAppDest{}

@@ -383,12 +383,15 @@ func TestMigrateByocTrunks_LinksDomainTrunk(t *testing.T) {
 		}
 	})
 	t.Run("domain missing on VoiceML", func(t *testing.T) {
-		res, err := migrateByocTrunks(context.Background(), baseSrc, domainSrc, baseDst, &fakeByocDomainDest{}, Options{})
-		if err != nil {
-			t.Fatalf("migrate: %v", err)
-		}
-		if res.Count(StatusSkipped) != 2 {
-			t.Errorf("result=%+v", res)
+		for dryRun, want := range map[bool]ItemStatus{false: StatusFailed, true: StatusPlanned} {
+			domainDst := &fakeByocDomainDest{}
+			res, err := migrateByocTrunks(context.Background(), baseSrc, domainSrc, baseDst, domainDst, Options{DryRun: dryRun})
+			if err != nil {
+				t.Fatalf("migrate: %v", err)
+			}
+			if got := itemOf(t, res, "domain acme.vml.voice.tel -> trunk Carrier").Status; got != want || len(domainDst.updates) != 0 {
+				t.Errorf("dry run %v: link %s, want %s; updates=%+v", dryRun, got, want, domainDst.updates)
+			}
 		}
 	})
 	t.Run("Twilio trunk missing", func(t *testing.T) {
@@ -475,5 +478,84 @@ func TestMigrateByocTrunks_DryRunPlansDomainLinkForPlannedTrunk(t *testing.T) {
 	}
 	if res.HasFailures() || res.Count(StatusPlanned) != 2 || len(domainDst.updatedDomains) != 0 {
 		t.Errorf("result=%+v updates=%v", res, domainDst.updatedDomains)
+	}
+}
+
+func TestMigrateByocTrunks_DryRunChecksReferences(t *testing.T) {
+	src := fakeByocTrunkSource{
+		trunks: []twvoice.VoiceV1ByocTrunk{
+			{Sid: strp("BY1"), FriendlyName: strp("Later"), ConnectionPolicySid: strp("NY1"), FromDomainSid: strp("SD1")},
+			{Sid: strp("BY2"), FriendlyName: strp("Never"), ConnectionPolicySid: strp("NYgone"), FromDomainSid: strp("SDgone")},
+		},
+		policies: []twvoice.VoiceV1ConnectionPolicy{{Sid: strp("NY1"), FriendlyName: strp("Primary")}},
+	}
+	domainSrc := fakeByocDomainSource{domains: []twapi.ApiV2010SipDomain{
+		{Sid: strp("SD1"), DomainName: strp("one.sip.twilio.com"), ByocTrunkSid: strp("BY1")},
+		{Sid: strp("SD2"), DomainName: strp("two.sip.twilio.com"), ByocTrunkSid: strp("BY2")},
+	}}
+
+	res, err := migrateByocTrunks(context.Background(), src, domainSrc, &fakeByocTrunkDest{}, &fakeByocDomainDest{}, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	wantItem(t, res, "Later", StatusPlanned, "")
+	wantItem(t, res, "domain one.vml.voice.tel -> trunk Later", StatusPlanned, "")
+	wantItem(t, res, "Never", StatusFailed, "no migrated connection policy for source SID NYgone")
+	wantItem(t, res, "Never", StatusFailed, "no migrated SIP domain for source SID SDgone")
+	wantItem(t, res, "domain two.vml.voice.tel -> trunk Never", StatusFailed, "no migrated BYOC trunk named Never")
+
+	// A real run needs them on VoiceML.
+	dst := &fakeByocTrunkDest{}
+	if res, err = migrateByocTrunks(context.Background(), src, domainSrc, dst, &fakeByocDomainDest{}, Options{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	wantItem(t, res, "Later", StatusFailed, "no migrated connection policy for source SID NY1")
+	if len(dst.created) != 0 {
+		t.Errorf("created=%+v", dst.created)
+	}
+}
+
+func TestMigrateByocTrunks_SharedNames(t *testing.T) {
+	src := fakeByocTrunkSource{
+		trunks: []twvoice.VoiceV1ByocTrunk{
+			{Sid: strp("BY1"), FriendlyName: strp("Twin")},
+			{Sid: strp("BY2"), FriendlyName: strp("Twin")},
+			{Sid: strp("BY3"), FriendlyName: strp("Copied")},
+			{Sid: strp("BY4"), FriendlyName: strp("Policy twin"), ConnectionPolicySid: strp("NY1")},
+			{Sid: strp("BY5"), FriendlyName: strp("Policy copied"), ConnectionPolicySid: strp("NY3")},
+		},
+		policies: []twvoice.VoiceV1ConnectionPolicy{
+			{Sid: strp("NY1"), FriendlyName: strp("P")}, {Sid: strp("NY2"), FriendlyName: strp("P")}, {Sid: strp("NY3"), FriendlyName: strp("Q")},
+		},
+	}
+	dst := &fakeByocTrunkDest{
+		existingTrunks: []voiceml.VoiceV1ByocTrunk{{Sid: strp("BYa"), FriendlyName: strp("Copied")}, {Sid: strp("BYb"), FriendlyName: strp("Copied")}},
+		existingPolicies: []voiceml.VoiceV1ConnectionPolicy{
+			{Sid: strp("NYa"), FriendlyName: strp("P")}, {Sid: strp("NYb"), FriendlyName: strp("Q")}, {Sid: strp("NYc"), FriendlyName: strp("Q")},
+		},
+	}
+	domainSrc := fakeByocDomainSource{domains: []twapi.ApiV2010SipDomain{
+		{Sid: strp("SD1"), DomainName: strp("one.sip.twilio.com"), ByocTrunkSid: strp("BY1")},
+		{Sid: strp("SD2"), DomainName: strp("two.sip.twilio.com"), ByocTrunkSid: strp("BY3")},
+	}}
+	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{
+		{Sid: strp("SDa"), DomainName: strp("one.vml.voice.tel")}, {Sid: strp("SDb"), DomainName: strp("two.vml.voice.tel")},
+	}}
+
+	for _, dryRun := range []bool{false, true} {
+		res, err := migrateByocTrunks(context.Background(), src, domainSrc, dst, domainDst, Options{DryRun: dryRun})
+		if err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if res.Count(StatusFailed) != 7 || len(res.Items) != 7 {
+			t.Errorf("dry run %v: every trunk and link should fail, got %+v", dryRun, res.Items)
+		}
+		if res.Items[0].Detail != sharedNameDetail || res.Items[1].Detail != sharedNameDetail {
+			t.Errorf("details: %+v", res.Items)
+		}
+		wantItem(t, res, "Copied", StatusFailed, sharedOnVoiceMLDetail)
+	}
+	if len(dst.created) != 0 || len(domainDst.updates) != 0 {
+		t.Errorf("created=%+v updates=%+v", dst.created, domainDst.updates)
 	}
 }

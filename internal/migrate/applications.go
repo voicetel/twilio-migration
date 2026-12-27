@@ -48,7 +48,8 @@ func allApplications(ctx context.Context, dst appDest, params voiceml.ListApplic
 // Applications migrates TwiML Applications: friendly name, voice and SMS request
 // URLs with their fallbacks, status callbacks, caller-ID lookup and the public
 // Connect flag. Idempotent by friendly name: an application whose friendly name
-// already exists on VoiceML is skipped.
+// already exists on VoiceML is skipped. Twilio applications that share a friendly
+// name are reported as failed, since nothing else tells them apart.
 //
 // Copied: FriendlyName, VoiceUrl, VoiceMethod, VoiceFallbackUrl,
 // VoiceFallbackMethod, VoiceCallerIdLookup, StatusCallback,
@@ -88,6 +89,7 @@ func migrateApplications(ctx context.Context, src appSource, dst appDest, opts O
 		have[voiceml.StringValue(a.FriendlyName)] = true
 	}
 
+	shared := sharedNames(apps, twilioAppName)
 	for _, a := range apps {
 		name := deref(a.FriendlyName)
 		item := ItemResult{ID: name}
@@ -96,6 +98,9 @@ func migrateApplications(ctx context.Context, src appSource, dst appDest, opts O
 		case name == "":
 			item.Status = StatusFailed
 			item.Detail = "source application has no friendly_name"
+		case shared[name]:
+			item.Status = StatusFailed
+			item.Detail = sharedNameDetail
 		case have[name]:
 			item.Status = StatusSkipped
 			item.Detail = "already present on VoiceML"
@@ -142,10 +147,20 @@ func applicationParams(a twapi.ApiV2010Application) voiceml.ApplicationParams {
 // application SID lookup listing.
 const appLookupPageSize = 1000
 
-// applicationSIDMap maps each Twilio application SID to the SID of the VoiceML
-// application with the same friendly name, the key the Applications migrator
-// creates them under. An application with no match on VoiceML has no entry.
-func applicationSIDMap(ctx context.Context, src appSource, dst appDest) (map[string]string, error) {
+// appBinding is where a reference to a Twilio application leads on VoiceML.
+type appBinding struct {
+	sid string // "" when it leads nowhere, which problem then explains
+	// problem is why there is no SID.
+	problem string
+	// pending is set when migrating applications is all it takes.
+	pending bool
+}
+
+// applicationBindings maps the SID of each Twilio application to the VoiceML
+// application of the same friendly name. A name that several applications have,
+// on either side, leads nowhere: a number bound to the wrong one of them would
+// run another application's calls.
+func applicationBindings(ctx context.Context, src appSource, dst appDest) (map[string]appBinding, error) {
 	apps, err := src.ListApplication(&twapi.ListApplicationParams{})
 	if err != nil {
 		return nil, fmt.Errorf("list Twilio applications: %w", err)
@@ -157,17 +172,31 @@ func applicationSIDMap(ctx context.Context, src appSource, dst appDest) (map[str
 		return nil, fmt.Errorf("list VoiceML applications: %w", err)
 	}
 
-	byName := make(map[string]string, len(existing))
+	sharedOnTwilio := sharedNames(apps, twilioAppName)
+	sharedOnVoiceML := sharedNames(existing, voiceMLAppName)
+	sidByName := make(map[string]string, len(existing))
 	for _, a := range existing {
-		byName[voiceml.StringValue(a.FriendlyName)] = voiceml.StringValue(a.Sid)
+		sidByName[voiceMLAppName(a)] = deref(a.Sid)
 	}
 
-	out := make(map[string]string, len(apps))
+	out := make(map[string]appBinding, len(apps))
 	for _, a := range apps {
-		if sid, ok := byName[deref(a.FriendlyName)]; ok {
-			out[deref(a.Sid)] = sid
+		name := twilioAppName(a)
+		b := appBinding{sid: sidByName[name]}
+		switch {
+		case name == "":
+			b = appBinding{problem: "has no friendly name to find it by on VoiceML"}
+		case sharedOnTwilio[name] || sharedOnVoiceML[name]:
+			b = appBinding{problem: fmt.Sprintf("shares its name %q with another, so they cannot be told apart; rename one and run again", name)}
+		case b.sid == "":
+			b = appBinding{problem: fmt.Sprintf("(%s) is not on VoiceML; migrate applications first", name), pending: true}
 		}
+		out[deref(a.Sid)] = b
 	}
 
 	return out, nil
 }
+
+func twilioAppName(a twapi.ApiV2010Application) string { return deref(a.FriendlyName) }
+
+func voiceMLAppName(a voiceml.Application) string { return deref(a.FriendlyName) }

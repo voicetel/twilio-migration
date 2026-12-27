@@ -50,7 +50,8 @@ func allConnectionPolicyTargets(ctx context.Context, dst connPolicyDest, policyS
 // Targets. Policies are idempotent by friendly name across every destination
 // page; Targets are idempotent by SIP URI across every destination target page
 // within their policy. Existing policies also have their missing targets
-// synced.
+// synced. A policy whose name another has, on either side, is reported as
+// failed: treating the two as one would send calls to each other's targets.
 //
 // Policy fields copied: FriendlyName (the only field in
 // CreateVoiceV1ConnectionPolicyParams). Other Twilio policy fields (AccountSid,
@@ -79,6 +80,13 @@ func (ConnectionPolicies) Migrate(ctx context.Context, c *Clients, opts Options)
 	return migrateConnectionPolicies(ctx, c.TwilioVoice, c.VoiceML.VoiceV1, opts)
 }
 
+func twilioPolicyName(p twvoice.VoiceV1ConnectionPolicy) string { return deref(p.FriendlyName) }
+
+func voiceMLPolicyName(p voiceml.VoiceV1ConnectionPolicy) string { return deref(p.FriendlyName) }
+
+// sharedOnVoiceMLDetail explains an item whose counterpart cannot be told.
+const sharedOnVoiceMLDetail = "several items on VoiceML have this name, so its counterpart cannot be told; rename or delete the others and run again"
+
 func migrateConnectionPolicies(ctx context.Context, src connPolicySource, dst connPolicyDest, opts Options) (Result, error) {
 	res := Result{Resource: "connection-policies"}
 
@@ -91,6 +99,8 @@ func migrateConnectionPolicies(ctx context.Context, src connPolicySource, dst co
 	if err != nil {
 		return res, fmt.Errorf("list VoiceML connection policies: %w", err)
 	}
+	shared := sharedNames(policies, twilioPolicyName)
+	sharedOnVoiceML := sharedNames(existing, voiceMLPolicyName)
 	byName := make(map[string]string, len(existing))
 	for _, p := range existing {
 		byName[deref(p.FriendlyName)] = deref(p.Sid)
@@ -105,6 +115,16 @@ func migrateConnectionPolicies(ctx context.Context, src connPolicySource, dst co
 		case name == "":
 			item.Status = StatusFailed
 			item.Detail = "source connection policy has no friendly_name"
+			res.Items = append(res.Items, item)
+			continue
+		case shared[name]:
+			item.Status = StatusFailed
+			item.Detail = sharedNameDetail
+			res.Items = append(res.Items, item)
+			continue
+		case sharedOnVoiceML[name]:
+			item.Status = StatusFailed
+			item.Detail = sharedOnVoiceMLDetail
 			res.Items = append(res.Items, item)
 			continue
 		case ok:
