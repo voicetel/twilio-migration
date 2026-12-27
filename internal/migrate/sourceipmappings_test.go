@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	twapi "github.com/twilio/twilio-go/rest/api/v2010"
@@ -158,6 +159,28 @@ func TestMigrateSourceIPMappings_DryRun(t *testing.T) {
 	}
 	if res.Count(StatusPlanned) != 1 || len(dst.created) != 0 {
 		t.Errorf("expected planned, got %+v / created=%+v", res, dst.created)
+	}
+}
+
+// On an empty VoiceML account the records and domains are still to be migrated.
+func TestMigrateSourceIPMappings_DryRunBeforeAnythingIsMigrated(t *testing.T) {
+	src := sampleMappingSource()
+	res, err := migrateSourceIPMappings(context.Background(), src, sampleDomainSource(), &fakeSourceIPMappingDest{}, &fakeByocDomainDest{}, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusPlanned) != 1 || len(res.Items) != 1 {
+		t.Errorf("want 1 planned item, got %+v", res.Items)
+	}
+
+	// What Twilio does not have either will never be there.
+	src.records = nil
+	res, err = migrateSourceIPMappings(context.Background(), src, fakeByocDomainSource{}, &fakeSourceIPMappingDest{}, &fakeByocDomainDest{}, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusFailed) != 1 || !strings.Contains(res.Items[0].Detail, "IP record") || !strings.Contains(res.Items[0].Detail, "SIP domain") {
+		t.Errorf("want 1 failed item naming both, got %+v", res.Items)
 	}
 }
 

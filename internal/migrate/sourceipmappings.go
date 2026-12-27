@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	twapi "github.com/twilio/twilio-go/rest/api/v2010"
@@ -75,16 +76,13 @@ func migrateSourceIPMappings(ctx context.Context, src sourceIPMappingSource, dom
 		id := "ip-record " + labelOr(ipLabelByOldSID, oldIPSID) + " -> domain " + labelOr(domainLabelByOldSID, oldDomainSID)
 		item := ItemResult{ID: id}
 
-		newIPSID, ipOK := newIPSIDByOldSID[oldIPSID]
-		newDomainSID, domainOK := newDomainSIDByOldSID[oldDomainSID]
+		newIPSID, ipErr := bridgedSID(newIPSIDByOldSID, "IP record", m.IpRecordSid, opts)
+		newDomainSID, domainErr := bridgedSID(newDomainSIDByOldSID, "SIP domain", m.SipDomainSid, opts)
 
 		switch {
-		case !ipOK:
+		case ipErr != nil || domainErr != nil:
 			item.Status = StatusFailed
-			item.Detail = "no migrated IP record for source SID " + oldIPSID
-		case !domainOK:
-			item.Status = StatusFailed
-			item.Detail = "no migrated SIP domain for source SID " + oldDomainSID
+			item.Detail = errors.Join(ipErr, domainErr).Error()
 		case have[newIPSID+"|"+newDomainSID]:
 			item.Status = StatusSkipped
 			item.Detail = "already present on VoiceML"
@@ -121,7 +119,8 @@ func labelOr(labels map[string]string, sid string) string {
 
 // sourceIPRecordBridge resolves old (Twilio) IP record SIDs to new
 // (VoiceML) ones by bridging through the IP address they share, and returns
-// a human-readable label (the IP address) for each old SID.
+// a human-readable label (the IP address) for each old SID. See bridgedSID for
+// what the first map says about records that are not on VoiceML.
 func sourceIPRecordBridge(ctx context.Context, src sourceIPMappingSource, dst sourceIPMappingDest) (newSIDByOldSID, labelByOldSID map[string]string, err error) {
 	twilioRecords, err := src.ListIpRecord(&twvoice.ListIpRecordParams{})
 	if err != nil {
@@ -143,9 +142,7 @@ func sourceIPRecordBridge(ctx context.Context, src sourceIPMappingSource, dst so
 		oldSID := deref(r.Sid)
 		addr := deref(r.IpAddress)
 		labelByOldSID[oldSID] = addr
-		if newSID, ok := newSIDByAddr[addr]; ok {
-			newSIDByOldSID[oldSID] = newSID
-		}
+		newSIDByOldSID[oldSID] = newSIDByAddr[addr]
 	}
 	return newSIDByOldSID, labelByOldSID, nil
 }
@@ -174,9 +171,7 @@ func sourceDomainBridge(ctx context.Context, src byocDomainSource, dst byocDomai
 		oldSID := deref(d.Sid)
 		name := deref(d.DomainName)
 		labelByOldSID[oldSID] = name
-		if newSID, ok := newSIDByName[voiceMLDomainName(name)]; ok {
-			newSIDByOldSID[oldSID] = newSID
-		}
+		newSIDByOldSID[oldSID] = newSIDByName[voiceMLDomainName(name)]
 	}
 	return newSIDByOldSID, labelByOldSID, nil
 }
