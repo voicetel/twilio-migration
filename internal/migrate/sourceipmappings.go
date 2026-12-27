@@ -127,7 +127,7 @@ func sourceIPRecordBridge(ctx context.Context, src sourceIPMappingSource, dst so
 	if err != nil {
 		return nil, nil, fmt.Errorf("list Twilio IP records: %w", err)
 	}
-	voicemlRecords, err := allIPRecords(ctx, dst)
+	voicemlRecords, err := allSourceIPMappingIPRecords(ctx, dst)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list VoiceML IP records: %w", err)
 	}
@@ -193,7 +193,7 @@ func allSourceIPMappings(ctx context.Context, dst sourceIPMappingDest) ([]voicem
 	)
 }
 
-func allIPRecords(ctx context.Context, dst sourceIPMappingDest) ([]voiceml.VoiceV1IpRecord, error) {
+func allSourceIPMappingIPRecords(ctx context.Context, dst sourceIPMappingDest) ([]voiceml.VoiceV1IpRecord, error) {
 	return listVoiceV1Pages(
 		func(params voiceml.V1PageParams) (*voiceml.VoiceV1IpRecordList, error) {
 			return dst.ListIpRecords(ctx, params)

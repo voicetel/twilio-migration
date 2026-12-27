@@ -268,7 +268,7 @@ func TestAllSourceIPLists_BadNextPage(t *testing.T) {
 	if _, err := allSourceIPMappings(context.Background(), dst); err == nil {
 		t.Error("expected bad mapping next page error")
 	}
-	if _, err := allIPRecords(context.Background(), dst); err == nil {
+	if _, err := allSourceIPMappingIPRecords(context.Background(), dst); err == nil {
 		t.Error("expected bad record next page error")
 	}
 }
