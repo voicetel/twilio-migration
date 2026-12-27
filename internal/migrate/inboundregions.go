@@ -63,7 +63,9 @@ func (d inboundRegionClient) UpdateSipDomain(ctx context.Context, domain string,
 // phone numbers and SIP domains that also exist on VoiceML. Idempotent: a
 // resource whose VoiceML region already equals Twilio's is skipped; a
 // resource with no route on Twilio or absent from VoiceML is skipped with the
-// reason. Twilio's Trunks route has no VoiceML counterpart.
+// reason. A dry run plans the region of a resource that is still to be migrated,
+// as a full run does that first. Twilio's Trunks route has no VoiceML
+// counterpart.
 type InboundRegions struct{}
 
 // Name implements Migrator.
@@ -110,11 +112,11 @@ func migrateInboundRegions(ctx context.Context, src inboundRegionListSource, rou
 		case number == "":
 			item.Status = StatusFailed
 			item.Detail = "source phone number has no phone_number value"
-		case !numberOnVoiceML[number]:
+		case !numberOnVoiceML[number] && !opts.DryRun:
 			item.Status = StatusSkipped
 			item.Detail = "phone number is not present on VoiceML"
 		default:
-			migratePhoneRegion(ctx, routes, dst, number, opts, &item)
+			migratePhoneRegion(ctx, routes, dst, number, numberOnVoiceML[number], opts, &item)
 		}
 		res.Items = append(res.Items, item)
 	}
@@ -127,11 +129,11 @@ func migrateInboundRegions(ctx context.Context, src inboundRegionListSource, rou
 		case rawName == "":
 			item.Status = StatusFailed
 			item.Detail = "source SIP domain has no domain_name"
-		case !domainOnVoiceML[name]:
+		case !domainOnVoiceML[name] && !opts.DryRun:
 			item.Status = StatusSkipped
 			item.Detail = "SIP domain is not present on VoiceML"
 		default:
-			migrateDomainRegion(ctx, routes, dst, rawName, name, opts, &item)
+			migrateDomainRegion(ctx, routes, dst, rawName, name, domainOnVoiceML[name], opts, &item)
 		}
 		res.Items = append(res.Items, item)
 	}
@@ -139,7 +141,7 @@ func migrateInboundRegions(ctx context.Context, src inboundRegionListSource, rou
 	return res, nil
 }
 
-func migratePhoneRegion(ctx context.Context, routes inboundRegionRouteSource, dst inboundRegionDest, number string, opts Options, item *ItemResult) {
+func migratePhoneRegion(ctx context.Context, routes inboundRegionRouteSource, dst inboundRegionDest, number string, onVoiceML bool, opts Options, item *ItemResult) {
 	twRoute, err := routes.FetchPhoneNumber(number)
 	if err != nil {
 		if isTwilioNotFound(err) {
@@ -152,6 +154,11 @@ func migratePhoneRegion(ctx context.Context, routes inboundRegionRouteSource, ds
 		return
 	}
 	twRegion := deref(twRoute.VoiceRegion)
+
+	if !onVoiceML {
+		planMissingRegion(item, "phone number", twRegion)
+		return
+	}
 
 	voiceRoute, err := dst.FetchPhoneNumber(ctx, number)
 	existing := ""
@@ -189,7 +196,7 @@ func migratePhoneRegion(ctx context.Context, routes inboundRegionRouteSource, ds
 	item.Detail = "voice region set to " + quoteEmptyRegion(twRegion)
 }
 
-func migrateDomainRegion(ctx context.Context, routes inboundRegionRouteSource, dst inboundRegionDest, rawName, name string, opts Options, item *ItemResult) {
+func migrateDomainRegion(ctx context.Context, routes inboundRegionRouteSource, dst inboundRegionDest, rawName, name string, onVoiceML bool, opts Options, item *ItemResult) {
 	twRoute, err := routes.FetchSipDomain(rawName)
 	if err != nil {
 		if isTwilioNotFound(err) {
@@ -202,6 +209,11 @@ func migrateDomainRegion(ctx context.Context, routes inboundRegionRouteSource, d
 		return
 	}
 	twRegion := deref(twRoute.VoiceRegion)
+
+	if !onVoiceML {
+		planMissingRegion(item, "SIP domain", twRegion)
+		return
+	}
 
 	voiceRoute, err := dst.FetchSipDomain(ctx, name)
 	existing := ""
@@ -237,6 +249,18 @@ func migrateDomainRegion(ctx context.Context, routes inboundRegionRouteSource, d
 	}
 	item.Status = StatusCreated
 	item.Detail = "voice region set to " + quoteEmptyRegion(twRegion)
+}
+
+// planMissingRegion reports, in a dry run, on a resource that VoiceML does not
+// have yet. Once migrated it starts out in the default region.
+func planMissingRegion(item *ItemResult, what, region string) {
+	if region == "" {
+		item.Status = StatusSkipped
+		item.Detail = "no voice region set on Twilio"
+		return
+	}
+	item.Status = StatusPlanned
+	item.Detail = "would set voice region to " + region + "; the " + what + " has to be migrated to VoiceML first"
 }
 
 func quoteEmptyRegion(region string) string {
