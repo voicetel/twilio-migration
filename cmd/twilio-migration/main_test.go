@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -84,40 +87,82 @@ func TestSplitCSV(t *testing.T) {
 	}
 }
 
-// --- report / printCoverage (take *os.File) ---
+// --- report / migrateAll / printCoverage ---
 
 func TestReport(t *testing.T) {
-	f, err := os.CreateTemp(t.TempDir(), "report")
-	if err != nil {
-		t.Fatalf("CreateTemp: %v", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	results := []migrate.Result{
-		{Resource: "applications", Items: []migrate.ItemResult{
-			{ID: "a", Status: migrate.StatusCreated},
-			{ID: "b", Status: migrate.StatusFailed, Detail: "boom"},
-			{ID: "c", Status: migrate.StatusCreated, Detail: "generated secret"},
-		}},
-	}
-
-	failures := report(f, results)
+	var out strings.Builder
+	failures := report(&out, migrate.Result{Resource: "applications", Items: []migrate.ItemResult{
+		{ID: "a", Status: migrate.StatusCreated},
+		{ID: "b", Status: migrate.StatusFailed, Detail: "boom"},
+		{ID: "c", Status: migrate.StatusCreated, Detail: "generated secret"},
+	}})
 	if failures != 1 {
 		t.Errorf("failures = %d, want 1", failures)
 	}
-
-	if _, err := f.Seek(0, 0); err != nil {
-		t.Fatalf("Seek: %v", err)
-	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		t.Fatalf("ReadAll: %v", err)
-	}
-	out := string(data)
-	for _, want := range []string{"Results:", "applications", "FAILED b: boom", "c: generated secret"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("report output missing %q, got:\n%s", want, out)
+	for _, want := range []string{"applications", "created=2", "failed=1", "FAILED b: boom", "c: generated secret"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("report output missing %q, got:\n%s", want, out.String())
 		}
+	}
+}
+
+// funcMigrator runs fn as its Migrate.
+type funcMigrator struct {
+	name string
+	fn   func() (migrate.Result, error)
+}
+
+func (f funcMigrator) Name() string { return f.name }
+func (f funcMigrator) Migrate(context.Context, *migrate.Clients, migrate.Options) (migrate.Result, error) {
+	return f.fn()
+}
+
+// secretMigrator creates one item whose Detail is the only copy of a secret,
+// calling during (if set) while it runs.
+func secretMigrator(during func()) migrate.Migrator {
+	return funcMigrator{name: "secrets", fn: func() (migrate.Result, error) {
+		if during != nil {
+			during()
+		}
+		return migrate.Result{Items: []migrate.ItemResult{
+			{ID: "device", Status: migrate.StatusCreated, Detail: "generated secret"},
+		}}, nil
+	}}
+}
+
+func TestMigrateAll_PrintsBeforeNextMigrator(t *testing.T) {
+	var out strings.Builder
+	next := funcMigrator{name: "next", fn: func() (migrate.Result, error) {
+		if !strings.Contains(out.String(), "device: generated secret") {
+			t.Errorf("secret not printed before the next migrator started, got:\n%s", out.String())
+		}
+		return migrate.Result{}, nil
+	}}
+
+	err := migrateAll(context.Background(), &out, nil, []migrate.Migrator{secretMigrator(nil), next}, migrate.Options{})
+	if err != nil {
+		t.Fatalf("migrateAll: %v", err)
+	}
+	if !strings.Contains(out.String(), "next") {
+		t.Errorf("second migrator not reported, got:\n%s", out.String())
+	}
+}
+
+func TestMigrateAll_CancelledStillReportsCreatedItems(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	next := funcMigrator{name: "next", fn: func() (migrate.Result, error) {
+		t.Error("migrator started after cancellation")
+		return migrate.Result{}, nil
+	}}
+
+	var out strings.Builder
+	err := migrateAll(ctx, &out, nil, []migrate.Migrator{secretMigrator(cancel), next}, migrate.Options{})
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "interrupted after 1 of 2") {
+		t.Errorf("migrateAll() = %v, want an interrupted error", err)
+	}
+	if !strings.Contains(out.String(), "device: generated secret") {
+		t.Errorf("created item not reported, got:\n%s", out.String())
 	}
 }
 
@@ -506,6 +551,53 @@ func TestRun_ReportsFailures(t *testing.T) {
 			t.Fatalf("run() = %v, want \"item(s) failed\"", err)
 		}
 	})
+}
+
+// TestRun_Interrupted sends this process a real signal while the first migrator
+// waits on VoiceML. The server answers only once the client gives up, so the
+// test passes only if the signal cancels the request in flight.
+func TestRun_Interrupted(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				if err := syscall.Kill(os.Getpid(), sig); err != nil {
+					t.Errorf("Kill: %v", err)
+				}
+				<-r.Context().Done()
+			}))
+			defer srv.Close()
+			setCredsEnv(t)
+			t.Setenv(config.EnvVoiceMLBaseURL, srv.URL)
+			restore := migrate.SetTestTwilioTransport(emptyTwilioTransport{})
+			defer restore()
+
+			errR, errW, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe: %v", err)
+			}
+			defer func() { _ = errR.Close() }()
+			origStderr := os.Stderr
+			os.Stderr = errW
+			defer func() { os.Stderr = origStderr }()
+
+			resetFlags([]string{"twilio-migration", "--only=queues,applications", "--yes"})
+			withStdout(t, func() {
+				err := run()
+				if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "interrupted after 1 of 2") {
+					t.Errorf("run() = %v, want an interrupted error", err)
+				}
+			})
+
+			// The notice is written from its own goroutine; reading a line waits for it.
+			r := bufio.NewReader(errR)
+			_, _ = r.ReadString('\n') // leading blank line
+			notice, err := r.ReadString('\n')
+			if err != nil || !strings.Contains(notice, "interrupted: stopping") {
+				t.Errorf("stderr notice = %q, %v", notice, err)
+			}
+			_ = errW.Close()
+		})
+	}
 }
 
 // TestRun_NewClientsError covers run()'s migrate.NewClients error-return

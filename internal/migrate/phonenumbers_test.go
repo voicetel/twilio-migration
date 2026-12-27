@@ -3,6 +3,8 @@ package migrate
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -100,6 +102,25 @@ func TestMigratePhoneNumbers_CreateError(t *testing.T) {
 	if got := res.Count(StatusFailed); got != 1 {
 		t.Errorf("failed=%d want 1", got)
 	}
+	if res.Items[0].Detail != "boom" {
+		t.Errorf("detail=%q want raw create error", res.Items[0].Detail)
+	}
+}
+
+func TestMigratePhoneNumbers_CreateNotFoundIsPortingHint(t *testing.T) {
+	src := fakePhoneSource{nums: []twapi.ApiV2010IncomingPhoneNumber{{PhoneNumber: strp("+12025550100")}}}
+	dst := &fakePhoneDest{createErr: errors.Join(voiceml.ErrNotFound, &voiceml.APIError{StatusCode: 404, Message: "not on carrier account"})}
+
+	res, err := migratePhoneNumbers(context.Background(), src, dst, fakeAppSource{}, &fakeAppDest{}, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusFailed) != 1 {
+		t.Fatalf("result=%+v", res)
+	}
+	if !strings.Contains(res.Items[0].Detail, "ported to VoiceTel first") {
+		t.Errorf("detail=%q want porting hint", res.Items[0].Detail)
+	}
 }
 
 func TestMigratePhoneNumbers_ListErrors(t *testing.T) {
@@ -149,6 +170,7 @@ func TestMigratePhoneNumbers_CarriesSMSAndStatusCallback(t *testing.T) {
 		SmsFallbackMethod:    strp("POST"),
 		StatusCallback:       strp("https://a.example/status"),
 		StatusCallbackMethod: strp("POST"),
+		VoiceCallerIdLookup:  boolp(true),
 	}}}
 	dst := &fakePhoneDest{}
 	apps := &recordingAppDest{}
@@ -179,6 +201,9 @@ func TestMigratePhoneNumbers_CarriesSMSAndStatusCallback(t *testing.T) {
 		}
 	}
 
+	if got.VoiceCallerIDLookup == nil || !*got.VoiceCallerIDLookup {
+		t.Errorf("VoiceCallerIDLookup not mapped: %v", got.VoiceCallerIDLookup)
+	}
 	if got.VoiceApplicationSid != nil || got.SmsApplicationSid != nil {
 		t.Errorf("unbound number got bindings: %+v", got)
 	}
@@ -240,7 +265,7 @@ func TestMigratePhoneNumbers_RemapsApplicationBindings(t *testing.T) {
 	}
 }
 
-func TestMigratePhoneNumbers_UnresolvedBindingFailsTheNumber(t *testing.T) {
+func TestMigratePhoneNumbers_UnresolvedBindingCreatesUnbound(t *testing.T) {
 	cases := []struct {
 		name string
 		num  twapi.ApiV2010IncomingPhoneNumber
@@ -260,12 +285,14 @@ func TestMigratePhoneNumbers_UnresolvedBindingFailsTheNumber(t *testing.T) {
 				t.Fatalf("migrate: %v", err)
 			}
 
-			if res.Count(StatusFailed) != 1 || len(dst.created) != 0 {
+			if res.Count(StatusCreated) != 1 || len(dst.created) != 1 {
 				t.Fatalf("result=%+v created=%+v", res, dst.created)
 			}
-
-			if !strings.Contains(res.Items[0].Detail, tc.want) {
-				t.Errorf("detail=%q want %q", res.Items[0].Detail, tc.want)
+			if dst.created[0].VoiceApplicationSid != nil || dst.created[0].SmsApplicationSid != nil {
+				t.Errorf("unresolved binding was sent: %+v", dst.created[0])
+			}
+			if !strings.Contains(res.Items[0].Detail, tc.want) || !strings.Contains(res.Items[0].Detail, "created without") {
+				t.Errorf("detail=%q want %q and omitted-binding note", res.Items[0].Detail, tc.want)
 			}
 		})
 	}
@@ -323,5 +350,72 @@ func TestDefaultRunsApplicationsBeforePhoneNumbers(t *testing.T) {
 
 	if apps < 0 || nums < 0 || apps > nums {
 		t.Errorf("applications at %d, phone-numbers at %d", apps, nums)
+	}
+}
+
+func newPhoneTestService(t *testing.T, rt http.RoundTripper) *voiceml.IncomingPhoneNumbersService {
+	t.Helper()
+	zero := 0
+	client, err := voiceml.NewClient(voiceml.ClientOptions{
+		AccountSid: "AC00000000000000000000000000abcd",
+		AuthToken:  "voicemltoken000000000000000000",
+		BaseURL:    "https://voiceml.test",
+		MaxRetries: &zero,
+		HTTPClient: &http.Client{Transport: rt},
+	})
+	if err != nil {
+		t.Fatalf("voiceml.NewClient: %v", err)
+	}
+	return client.IncomingPhoneNumbers
+}
+
+func TestMigratePhoneNumbers_SkipsNumberOnPageTwo(t *testing.T) {
+	const path = "/2010-04-01/Accounts/AC00000000000000000000000000abcd/IncomingPhoneNumbers.json"
+	postCount := 0
+	rt := appRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == path && req.URL.Query().Get("PageToken") == "":
+			return appJSONResponse(req, http.StatusOK, `{
+				"incoming_phone_numbers": [{"sid":"PN1","phone_number":"+12025550100"}],
+				"next_page_uri": "https://voiceml.test`+path+`?PageToken=p2",
+				"page": 0, "page_size": 1
+			}`), nil
+		case req.Method == http.MethodGet && req.URL.Path == path && req.URL.Query().Get("PageToken") == "p2":
+			return appJSONResponse(req, http.StatusOK, `{
+				"incoming_phone_numbers": [{"sid":"PN2","phone_number":"+12025550101"}],
+				"page": 1, "page_size": 1
+			}`), nil
+		case req.Method == http.MethodPost && req.URL.Path == path:
+			postCount++
+			return appJSONResponse(req, http.StatusCreated, `{"sid":"PN3","phone_number":"+12025550102"}`), nil
+		default:
+			return nil, fmt.Errorf("unexpected request %s %s?%s", req.Method, req.URL.Path, req.URL.RawQuery)
+		}
+	})
+	svc := newPhoneTestService(t, rt)
+	src := fakePhoneSource{nums: []twapi.ApiV2010IncomingPhoneNumber{
+		{PhoneNumber: strp("+12025550100")},
+		{PhoneNumber: strp("+12025550101")},
+		{PhoneNumber: strp("+12025550102")},
+	}}
+	res, err := migratePhoneNumbers(context.Background(), src, svc, fakeAppSource{}, &fakeAppDest{}, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusSkipped) != 2 || res.Count(StatusCreated) != 1 || res.HasFailures() {
+		t.Errorf("unexpected result: %+v", res)
+	}
+	if postCount != 1 {
+		t.Errorf("POST count=%d want 1", postCount)
+	}
+}
+
+func TestAllPhoneNumbers_IterateError(t *testing.T) {
+	rt := appRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return appJSONResponse(req, http.StatusInternalServerError, `{"code":20004,"message":"boom","status":500}`), nil
+	})
+	svc := newPhoneTestService(t, rt)
+	if _, err := allPhoneNumbers(context.Background(), svc, nil); err == nil {
+		t.Error("expected Iterate error")
 	}
 }
