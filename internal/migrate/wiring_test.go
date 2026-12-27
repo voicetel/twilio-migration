@@ -68,7 +68,9 @@ func newWiringTestClients(t *testing.T) (*Clients, func()) {
 		TwilioMessaging:     rc.MessagingV1,
 		TwilioVoice:         rc.VoiceV1,
 		TwilioConversations: rc.ConversationsV1,
-		TwilioAssistants:    rc.AssistantsV1,
+		TwilioAssistants:    newAssistantsReader(rc.RequestHandler),
+		TwilioRoutesV2:      rc.RoutesV2,
+		TwilioVoiceV2:       rc.VoiceV2,
 		VoiceML:             vc,
 	}, vmServer.Close
 }
