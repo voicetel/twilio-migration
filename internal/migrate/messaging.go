@@ -133,7 +133,10 @@ func migrateMessaging(ctx context.Context, src messagingSource, dst messagingDes
 		}
 		res.Items = append(res.Items, item)
 
-		if serviceSID == "" {
+		// A service planned on dry-run has no VoiceML SID yet, but its source
+		// sender pool is still read and planned against existing VoiceML numbers.
+		planNewPool := opts.DryRun && !present[name] && name != ""
+		if serviceSID == "" && !planNewPool {
 			continue
 		}
 		entries, pErr := src.ListPhoneNumber(deref(s.Sid), &twmsg.ListPhoneNumberParams{})
@@ -180,13 +183,17 @@ func messagingServiceParams(s twmsg.MessagingV1Service, name string) voiceml.Cre
 }
 
 func migrateMessagingPool(ctx context.Context, dst messagingDest, pager messagingPager, opts Options, voicemlServiceSID, serviceName string, numbers []twmsg.MessagingV1PhoneNumber, pnSIDByNumber map[string]string, res *Result) error {
-	existing, err := listAllMessagingPoolNumbers(ctx, dst, pager, voicemlServiceSID, voiceml.ListMessagingServicePhoneNumbersParams{})
-	if err != nil {
-		return fmt.Errorf("list VoiceML sender pool for %s: %w", serviceName, err)
-	}
-	inPool := make(map[string]bool, len(existing))
-	for _, entry := range existing {
-		inPool[entry.Sid] = true
+	inPool := make(map[string]bool)
+	// A service that only exists as a dry-run plan has no VoiceML SID and no
+	// destination pool to read yet.
+	if voicemlServiceSID != "" {
+		existing, err := listAllMessagingPoolNumbers(ctx, dst, pager, voicemlServiceSID, voiceml.ListMessagingServicePhoneNumbersParams{})
+		if err != nil {
+			return fmt.Errorf("list VoiceML sender pool for %s: %w", serviceName, err)
+		}
+		for _, entry := range existing {
+			inPool[entry.Sid] = true
+		}
 	}
 
 	for _, num := range numbers {
