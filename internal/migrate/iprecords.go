@@ -3,6 +3,8 @@ package migrate
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strconv"
 
 	twvoice "github.com/twilio/twilio-go/rest/voice/v1"
 	voiceml "github.com/voicetel/voiceml-go-sdk"
@@ -10,6 +12,7 @@ import (
 
 // ipRecordSource is the slice of twilio-go used to read Voice v1 IP Records.
 type ipRecordSource interface {
+	// ListIpRecord auto-paginates on the Twilio side via StreamIpRecord.
 	ListIpRecord(params *twvoice.ListIpRecordParams) ([]twvoice.VoiceV1IpRecord, error)
 }
 
@@ -19,10 +22,79 @@ type ipRecordDest interface {
 	CreateIpRecord(ctx context.Context, params voiceml.CreateVoiceV1IpRecordParams) (*voiceml.VoiceV1IpRecord, error)
 }
 
+// listAllVoiceV1 reads every page of a Voice v1 list endpoint, following the
+// Page / PageToken cursor carried by meta.next_page_url until no next page
+// remains. It never loops forever on a repeated next_page_url.
+func listAllVoiceV1[T any](ctx context.Context, fetch func(context.Context, voiceml.V1PageParams) ([]T, voiceml.VoiceV1Meta, error)) ([]T, error) {
+	var out []T
+	var params voiceml.V1PageParams
+	var lastNextURL string
+	for {
+		items, meta, err := fetch(ctx, params)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, items...)
+		if !meta.HasNextPage() {
+			return out, nil
+		}
+		nextURL := *meta.NextPageURL
+		if nextURL == lastNextURL {
+			return nil, fmt.Errorf("next page URL repeats cursor %q", nextURL)
+		}
+		next, err := nextV1PageParams(nextURL)
+		if err != nil {
+			return nil, err
+		}
+		lastNextURL = nextURL
+		params = next
+	}
+}
+
+// nextV1PageParams extracts the PageToken and Page cursor query parameters
+// from a Voice v1 meta.next_page_url for the next List call.
+func nextV1PageParams(nextPageURL string) (voiceml.V1PageParams, error) {
+	u, err := url.Parse(nextPageURL)
+	if err != nil {
+		return voiceml.V1PageParams{}, fmt.Errorf("parse next page URL: %w", err)
+	}
+	q := u.Query()
+	var params voiceml.V1PageParams
+	if token := q.Get("PageToken"); token != "" {
+		params.PageToken = voiceml.String(token)
+	}
+	if page := q.Get("Page"); page != "" {
+		n, err := strconv.Atoi(page)
+		if err != nil {
+			return voiceml.V1PageParams{}, fmt.Errorf("parse next page number %q: %w", page, err)
+		}
+		params.Page = voiceml.Int(n)
+	}
+	if params.PageToken == nil && params.Page == nil {
+		return voiceml.V1PageParams{}, fmt.Errorf("next page URL %q carries no page cursor", nextPageURL)
+	}
+	return params, nil
+}
+
+func allIPRecords(ctx context.Context, dst ipRecordDest) ([]voiceml.VoiceV1IpRecord, error) {
+	return listAllVoiceV1(ctx, func(ctx context.Context, params voiceml.V1PageParams) ([]voiceml.VoiceV1IpRecord, voiceml.VoiceV1Meta, error) {
+		page, err := dst.ListIpRecords(ctx, params)
+		if err != nil {
+			return nil, voiceml.VoiceV1Meta{}, err
+		}
+		return page.IpRecords, page.Meta, nil
+	})
+}
+
 // IPRecords migrates Voice v1 IP Records (standalone allowed source IPs).
-// Idempotent by IP address. Standalone: does not itself reference any other
-// resource, but a future source-ip-mappings migrator will need to resolve
-// its old→new SID map, so this runs early in Default().
+// Idempotent by IP address (ip_address) across every destination page.
+//
+// Copied: IpAddress, FriendlyName and CidrPrefixLength (when > 0; omitted
+// otherwise so the destination's default full-host /32 prefix applies, matching
+// Twilio's default of 32). Twilio fields with no destination: AccountSid,
+// DateCreated, DateUpdated, Sid and Url are server-assigned metadata.
+// Standalone: does not itself reference any other resource, but
+// SourceIPMappings needs its SIDs, so this runs early in Default().
 type IPRecords struct{}
 
 // Name implements Migrator.
@@ -41,13 +113,13 @@ func migrateIPRecords(ctx context.Context, src ipRecordSource, dst ipRecordDest,
 		return res, fmt.Errorf("list Twilio IP records: %w", err)
 	}
 
-	existing, err := dst.ListIpRecords(ctx, voiceml.V1PageParams{})
+	existing, err := allIPRecords(ctx, dst)
 	if err != nil {
 		return res, fmt.Errorf("list VoiceML IP records: %w", err)
 	}
 
-	have := make(map[string]bool, len(existing.IpRecords))
-	for _, r := range existing.IpRecords {
+	have := make(map[string]bool, len(existing))
+	for _, r := range existing {
 		have[deref(r.IpAddress)] = true
 	}
 
