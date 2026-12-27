@@ -19,10 +19,47 @@ type appDest interface {
 	Create(ctx context.Context, params voiceml.ApplicationParams) (*voiceml.Application, error)
 }
 
+// applicationIterator is implemented by the real Applications service and
+// reads every page. Fakes in tests need only implement appDest.
+type applicationIterator interface {
+	Iterate(ctx context.Context, params voiceml.ListApplicationsParams) *voiceml.Pager[voiceml.Application]
+}
+
+// allApplications reads every destination page when the destination supports
+// Iterate, falling back to one List call for test fakes.
+func allApplications(ctx context.Context, dst appDest, params voiceml.ListApplicationsParams) ([]voiceml.Application, error) {
+	if it, ok := dst.(applicationIterator); ok {
+		var out []voiceml.Application
+		for app, err := range it.Iterate(ctx, params).All() {
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, app)
+		}
+		return out, nil
+	}
+	existing, err := dst.List(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	return existing.Applications, nil
+}
+
 // Applications migrates TwiML Applications: friendly name, voice and SMS request
 // URLs with their fallbacks, status callbacks, caller-ID lookup and the public
 // Connect flag. Idempotent by friendly name: an application whose friendly name
 // already exists on VoiceML is skipped.
+//
+// Copied: FriendlyName, VoiceUrl, VoiceMethod, VoiceFallbackUrl,
+// VoiceFallbackMethod, VoiceCallerIdLookup, StatusCallback,
+// StatusCallbackMethod, MessageStatusCallback, SmsStatusCallback, SmsUrl,
+// SmsMethod, SmsFallbackUrl, SmsFallbackMethod and
+// PublicApplicationConnectEnabled. VoiceML's request-only StatusCallbackEvent
+// has no Twilio application source.
+//
+// Twilio fields with no destination on VoiceML: AccountSid, ApiVersion,
+// DateCreated, DateUpdated, Sid and Uri are server-assigned metadata and are
+// left to the destination to generate.
 type Applications struct{}
 
 // Name implements Migrator.
@@ -41,13 +78,13 @@ func migrateApplications(ctx context.Context, src appSource, dst appDest, opts O
 		return res, fmt.Errorf("list Twilio applications: %w", err)
 	}
 
-	existing, err := dst.List(ctx, voiceml.ListApplicationsParams{})
+	existing, err := allApplications(ctx, dst, voiceml.ListApplicationsParams{})
 	if err != nil {
 		return res, fmt.Errorf("list VoiceML applications: %w", err)
 	}
 
-	have := make(map[string]bool, len(existing.Applications))
-	for _, a := range existing.Applications {
+	have := make(map[string]bool, len(existing))
+	for _, a := range existing {
 		have[voiceml.StringValue(a.FriendlyName)] = true
 	}
 
@@ -101,9 +138,8 @@ func applicationParams(a twapi.ApiV2010Application) voiceml.ApplicationParams {
 	}
 }
 
-// appLookupPageSize is the largest page the API serves. The listing behind
-// applicationSIDMap is one page, so an account would need more applications
-// than this before a binding could be reported unresolved by mistake.
+// appLookupPageSize is the largest page the API serves, used for the
+// application SID lookup listing.
 const appLookupPageSize = 1000
 
 // applicationSIDMap maps each Twilio application SID to the SID of the VoiceML
@@ -116,14 +152,13 @@ func applicationSIDMap(ctx context.Context, src appSource, dst appDest) (map[str
 	}
 
 	pageSize := appLookupPageSize
-
-	existing, err := dst.List(ctx, voiceml.ListApplicationsParams{PageSize: &pageSize})
+	existing, err := allApplications(ctx, dst, voiceml.ListApplicationsParams{PageSize: &pageSize})
 	if err != nil {
 		return nil, fmt.Errorf("list VoiceML applications: %w", err)
 	}
 
-	byName := make(map[string]string, len(existing.Applications))
-	for _, a := range existing.Applications {
+	byName := make(map[string]string, len(existing))
+	for _, a := range existing {
 		byName[voiceml.StringValue(a.FriendlyName)] = voiceml.StringValue(a.Sid)
 	}
 

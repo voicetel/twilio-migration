@@ -21,7 +21,8 @@ func TestNewClients(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClients: %v", err)
 	}
-	if c.Twilio == nil || c.TwilioMessaging == nil || c.VoiceML == nil {
+	if c.Twilio == nil || c.TwilioMessaging == nil || c.TwilioAssistants == nil ||
+		c.TwilioRoutesV2 == nil || c.TwilioVoiceV2 == nil || c.VoiceML == nil {
 		t.Errorf("expected all client fields populated, got %+v", c)
 	}
 }

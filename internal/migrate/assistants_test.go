@@ -5,47 +5,46 @@ import (
 	"errors"
 	"testing"
 
-	twasst "github.com/twilio/twilio-go/rest/assistants/v1"
 	voiceml "github.com/voicetel/voiceml-go-sdk"
 )
 
 // --- fakes ---
 
 type fakeAsstSource struct {
-	assistants      []twasst.AssistantsV1Assistant
-	tools           []twasst.AssistantsV1Tool
-	knowledge       []twasst.AssistantsV1Knowledge
-	toolsByAsst     map[string][]twasst.AssistantsV1Tool
-	knowledgeByAsst map[string][]twasst.AssistantsV1Knowledge
+	assistants      []assistant
+	tools           []assistantTool
+	knowledge       []assistantKnowledge
+	toolsByAsst     map[string][]assistantTool
+	knowledgeByAsst map[string][]assistantKnowledge
 
 	assistantErr, toolErr, knowledgeErr, toolByAsstErr, knowledgeByAsstErr error
 }
 
-func (f fakeAsstSource) ListAssistants(*twasst.ListAssistantsParams) ([]twasst.AssistantsV1Assistant, error) {
+func (f fakeAsstSource) ListAssistants() ([]assistant, error) {
 	if f.assistantErr != nil {
 		return nil, f.assistantErr
 	}
 	return f.assistants, nil
 }
-func (f fakeAsstSource) ListTools(*twasst.ListToolsParams) ([]twasst.AssistantsV1Tool, error) {
+func (f fakeAsstSource) ListTools() ([]assistantTool, error) {
 	if f.toolErr != nil {
 		return nil, f.toolErr
 	}
 	return f.tools, nil
 }
-func (f fakeAsstSource) ListKnowledge(*twasst.ListKnowledgeParams) ([]twasst.AssistantsV1Knowledge, error) {
+func (f fakeAsstSource) ListKnowledge() ([]assistantKnowledge, error) {
 	if f.knowledgeErr != nil {
 		return nil, f.knowledgeErr
 	}
 	return f.knowledge, nil
 }
-func (f fakeAsstSource) ListToolsByAssistant(id string, _ *twasst.ListToolsByAssistantParams) ([]twasst.AssistantsV1Tool, error) {
+func (f fakeAsstSource) ListToolsByAssistant(id string) ([]assistantTool, error) {
 	if f.toolByAsstErr != nil {
 		return nil, f.toolByAsstErr
 	}
 	return f.toolsByAsst[id], nil
 }
-func (f fakeAsstSource) ListKnowledgeByAssistant(id string, _ *twasst.ListKnowledgeByAssistantParams) ([]twasst.AssistantsV1Knowledge, error) {
+func (f fakeAsstSource) ListKnowledgeByAssistant(id string) ([]assistantKnowledge, error) {
 	if f.knowledgeByAsstErr != nil {
 		return nil, f.knowledgeByAsstErr
 	}
@@ -162,17 +161,17 @@ func (f *fakeAsstDest) AttachKnowledgeToAssistant(_ context.Context, assistantID
 
 func fullAsstSource() fakeAsstSource {
 	return fakeAsstSource{
-		assistants: []twasst.AssistantsV1Assistant{{
-			Id: "AAold", Name: "Support Bot", Owner: "Acme", Model: "gpt-4o", PersonalityPrompt: "Be helpful.",
+		assistants: []assistant{{
+			ID: "AAold", Name: "Support Bot", Owner: "Acme", Model: "gpt-4o", PersonalityPrompt: "Be helpful.",
 			CustomerAi: map[string]interface{}{"perception_engine_enabled": true, "personalization_engine_enabled": false},
 		}},
-		tools:     []twasst.AssistantsV1Tool{{Id: "TLold", Name: "lookup", Type: "WEBHOOK", Enabled: true, Description: "looks stuff up", Meta: map[string]interface{}{"method": "GET"}}},
-		knowledge: []twasst.AssistantsV1Knowledge{{Id: "KNold", Name: "faq", Type: "Text", Description: "FAQ doc", EmbeddingModel: "text-embedding-3", KnowledgeSourceDetails: map[string]interface{}{"text": "hello"}}},
-		toolsByAsst: map[string][]twasst.AssistantsV1Tool{
-			"AAold": {{Id: "TLold", Name: "lookup"}},
+		tools:     []assistantTool{{Name: "lookup", Type: "WEBHOOK", Enabled: true, Description: "looks stuff up", Meta: map[string]interface{}{"method": "GET"}}},
+		knowledge: []assistantKnowledge{{Name: "faq", Type: "Text", Description: "FAQ doc", EmbeddingModel: "text-embedding-3", KnowledgeSourceDetails: map[string]interface{}{"text": "hello"}}},
+		toolsByAsst: map[string][]assistantTool{
+			"AAold": {{Name: "lookup"}},
 		},
-		knowledgeByAsst: map[string][]twasst.AssistantsV1Knowledge{
-			"AAold": {{Id: "KNold", Name: "faq"}},
+		knowledgeByAsst: map[string][]assistantKnowledge{
+			"AAold": {{Name: "faq"}},
 		},
 	}
 }
@@ -227,9 +226,9 @@ func TestMigrateAssistants_DryRun(t *testing.T) {
 
 func TestMigrateAssistants_EmptyNames(t *testing.T) {
 	src := fakeAsstSource{
-		assistants: []twasst.AssistantsV1Assistant{{Id: "AA1"}},
-		tools:      []twasst.AssistantsV1Tool{{Id: "TL1"}},
-		knowledge:  []twasst.AssistantsV1Knowledge{{Id: "KN1"}},
+		assistants: []assistant{{ID: "AA1"}},
+		tools:      []assistantTool{{}},
+		knowledge:  []assistantKnowledge{{}},
 	}
 	res, err := migrateAssistants(context.Background(), src, &fakeAsstDest{}, Options{})
 	if err != nil {
@@ -304,9 +303,9 @@ func TestMigrateAssistants_UnresolvableAttachments(t *testing.T) {
 	// An assistant references tool/knowledge IDs that never showed up in the
 	// top-level Tools/Knowledge lists at all.
 	src := fakeAsstSource{
-		assistants:      []twasst.AssistantsV1Assistant{{Id: "AAold", Name: "Bot"}},
-		toolsByAsst:     map[string][]twasst.AssistantsV1Tool{"AAold": {{Id: "TLmissing", Name: "ghost-tool"}}},
-		knowledgeByAsst: map[string][]twasst.AssistantsV1Knowledge{"AAold": {{Id: "KNmissing", Name: "ghost-knowledge"}}},
+		assistants:      []assistant{{ID: "AAold", Name: "Bot"}},
+		toolsByAsst:     map[string][]assistantTool{"AAold": {{Name: "ghost-tool"}}},
+		knowledgeByAsst: map[string][]assistantKnowledge{"AAold": {{Name: "ghost-knowledge"}}},
 	}
 	res, err := migrateAssistants(context.Background(), src, &fakeAsstDest{}, Options{})
 	if err != nil {
