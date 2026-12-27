@@ -251,8 +251,7 @@ func (r *sipRun) migrateCredentials(twilioListSid, twilioListLabel, voicemlListS
 // have stored it all the same. Later runs would then skip it, so this is the
 // only chance to learn its password.
 func credentialErrorDetail(err error, password string) string {
-	var refused *voiceml.APIError
-	if errors.As(err, &refused) {
+	if refusedByVoiceML(err) {
 		return err.Error()
 	}
 	return err.Error() + "; the credential may have been created all the same, with this NEW generated password: " + password

@@ -200,7 +200,7 @@ func TestMigrateAPIKeys_Table(t *testing.T) {
 	srcListErr := errors.New("twilio api unavailable")
 	dstListErr := errors.New("voiceml list unavailable")
 	page2Err := errors.New("page 2 unavailable")
-	createFailErr := errors.New("voiceml: HTTP 400: friendly name rejected")
+	createFailErr := &voiceml.APIError{StatusCode: http.StatusBadRequest, Message: "friendly name rejected"}
 
 	nextWithToken := func(token string) *voiceml.Page {
 		return &voiceml.Page{
@@ -986,4 +986,48 @@ func TestAPIKeysMigrate_RealClientListErrors(t *testing.T) {
 		}
 		apiKeyAssertNoCanary(t, "error and logs", err.Error()+logBuf.String(), apiKeyAllCanaries...)
 	})
+}
+
+// A create without an answer may have left a key behind whose secret is lost.
+func TestMigrateAPIKeys_CreateErrors(t *testing.T) {
+	const hint = "delete it there before running again"
+	src := fakeAPIKeySource{keys: []twapi.ApiV2010Key{{FriendlyName: strp("build")}}}
+
+	lost := errors.New("connection reset")
+	refused := &voiceml.APIError{StatusCode: http.StatusBadRequest, Code: 20001, Message: "bad name"}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantHint bool
+	}{
+		{"no answer", lost, true},
+		{"refused by the API", refused, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := apiKeyMigrate(context.Background(), src, &fakeAPIKeyDest{createErrs: []error{tc.err}}, Options{})
+			if err != nil || len(res.Items) != 1 {
+				t.Fatalf("res=%+v err=%v", res, err)
+			}
+			item := res.Items[0]
+			if item.Status != StatusFailed || !strings.HasPrefix(item.Detail, tc.err.Error()) || strings.Contains(item.Detail, hint) != tc.wantHint {
+				t.Errorf("item=%+v, want failed with %q, hint %v", item, tc.err, tc.wantHint)
+			}
+		})
+	}
+}
+
+func TestMigrateAPIKeys_InterruptedBeforeCreate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	dst := &fakeAPIKeyDest{}
+	res, err := apiKeyMigrate(ctx, fakeAPIKeySource{keys: []twapi.ApiV2010Key{{FriendlyName: strp("build")}}}, dst, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if len(dst.created) != 0 {
+		t.Errorf("created after the interrupt: %+v", dst.created)
+	}
+	if want := (ItemResult{"build", StatusFailed, context.Canceled.Error()}); len(res.Items) != 1 || res.Items[0] != want {
+		t.Errorf("items=%+v want %+v", res.Items, want)
+	}
 }
