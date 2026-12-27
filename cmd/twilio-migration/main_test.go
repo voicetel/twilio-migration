@@ -106,6 +106,27 @@ func TestReport(t *testing.T) {
 	}
 }
 
+func TestReport_PlannedAndSkipped(t *testing.T) {
+	var out strings.Builder
+	report(&out, migrate.Result{Resource: "sip", Items: []migrate.ItemResult{
+		{ID: "a", Status: migrate.StatusPlanned},
+		{ID: "b", Status: migrate.StatusPlanned, Detail: "password will be generated"},
+		{ID: "c", Status: migrate.StatusSkipped},
+		{ID: "d", Status: migrate.StatusSkipped, Detail: "already present on VoiceML"},
+		{ID: "e", Status: migrate.StatusSkipped, Detail: "already attached on VoiceML"},
+		{ID: "f", Status: migrate.StatusSkipped, Detail: "already present on VoiceML; messages not replayed"},
+		{ID: "g", Status: migrate.StatusSkipped, Detail: "no destination equivalent"},
+	}})
+	want := "  sip              created=0 skipped=5 planned=2 failed=0\n" +
+		"      planned a\n" +
+		"      planned b: password will be generated\n" +
+		"      skipped f: already present on VoiceML; messages not replayed\n" +
+		"      skipped g: no destination equivalent\n"
+	if out.String() != want {
+		t.Errorf("report output:\n%s\nwant:\n%s", out.String(), want)
+	}
+}
+
 // funcMigrator runs fn as its Migrate.
 type funcMigrator struct {
 	name string
@@ -229,7 +250,7 @@ func TestConfirm(t *testing.T) {
 	}
 	for _, c := range cases {
 		withStdin(t, c.in, func() {
-			if got := confirm("Proceed?"); got != c.want {
+			if got := newTerminalPrompter().confirm("Proceed?"); got != c.want {
 				t.Errorf("confirm() with input %q = %v, want %v", c.in, got, c.want)
 			}
 		})
@@ -239,7 +260,7 @@ func TestConfirm(t *testing.T) {
 func TestConfirm_ReadError(t *testing.T) {
 	// Immediately-closed stdin: ReadString hits EOF before any delimiter.
 	withStdin(t, "", func() {
-		if got := confirm("Proceed?"); got != false {
+		if got := newTerminalPrompter().confirm("Proceed?"); got != false {
 			t.Errorf("confirm() on EOF = %v, want false", got)
 		}
 	})
@@ -450,6 +471,24 @@ func TestRun_AbortedByConfirm(t *testing.T) {
 			err := run()
 			if err == nil || !strings.Contains(err.Error(), "aborted") {
 				t.Fatalf("run() = %v, want \"aborted\"", err)
+			}
+		})
+	})
+}
+
+// TestRun_PipedCredentialsAndConfirmation pipes the four credentials and the
+// confirmation together; the answer must survive the credential prompts.
+func TestRun_PipedCredentialsAndConfirmation(t *testing.T) {
+	clearCredsEnv(t)
+	t.Setenv(config.EnvVoiceMLBaseURL, newEmptyVoiceMLServer(t))
+	restore := migrate.SetTestTwilioTransport(emptyTwilioTransport{})
+	defer restore()
+
+	resetFlags([]string{"twilio-migration", "--only=queues"})
+	withStdout(t, func() {
+		withStdin(t, "AC1\ntoken1\nAC2\ntoken2\ny\n", func() {
+			if err := run(); err != nil {
+				t.Fatalf("run() with piped answers: %v", err)
 			}
 		})
 	})
