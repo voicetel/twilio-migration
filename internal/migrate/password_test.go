@@ -3,6 +3,8 @@ package migrate
 import (
 	"crypto/rand"
 	"errors"
+	"io"
+	"math/big"
 	"strings"
 	"testing"
 )
@@ -34,6 +36,12 @@ func TestGeneratePassword(t *testing.T) {
 		if len(pw) != generatedPasswordLen {
 			t.Fatalf("length = %d, want %d", len(pw), generatedPasswordLen)
 		}
+		if len(pw) < 12 {
+			t.Fatalf("password %q is shorter than 12 characters", pw)
+		}
+		if !strings.ContainsAny(pw, passwordUppercase) || !strings.ContainsAny(pw, passwordLowercase) || !strings.ContainsAny(pw, passwordDigits) {
+			t.Fatalf("password %q misses a required character class", pw)
+		}
 		for _, r := range pw {
 			if !strings.ContainsRune(passwordAlphabet, r) {
 				t.Fatalf("password %q contains out-of-alphabet rune %q", pw, r)
@@ -43,5 +51,21 @@ func TestGeneratePassword(t *testing.T) {
 			t.Fatalf("generated a duplicate password %q — not random", pw)
 		}
 		seen[pw] = true
+	}
+}
+
+func TestGeneratePassword_ShuffleRandError(t *testing.T) {
+	orig := randomInt
+	defer func() { randomInt = orig }()
+	calls := 0
+	randomInt = func(io.Reader, *big.Int) (*big.Int, error) {
+		calls++
+		if calls > generatedPasswordLen {
+			return nil, errors.New("no entropy")
+		}
+		return big.NewInt(0), nil
+	}
+	if _, err := generatePassword(); err == nil {
+		t.Fatal("expected an error when the random source fails during shuffling")
 	}
 }
