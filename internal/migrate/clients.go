@@ -6,10 +6,11 @@ import (
 	twilio "github.com/twilio/twilio-go"
 	twclient "github.com/twilio/twilio-go/client"
 	twapi "github.com/twilio/twilio-go/rest/api/v2010"
-	twasst "github.com/twilio/twilio-go/rest/assistants/v1"
 	twconv "github.com/twilio/twilio-go/rest/conversations/v1"
 	twmsg "github.com/twilio/twilio-go/rest/messaging/v1"
+	twroutes "github.com/twilio/twilio-go/rest/routes/v2"
 	twvoice "github.com/twilio/twilio-go/rest/voice/v1"
+	twvoicev2 "github.com/twilio/twilio-go/rest/voice/v2"
 	voiceml "github.com/voicetel/voiceml-go-sdk"
 
 	"github.com/voicetel/twilio-migration/internal/config"
@@ -31,8 +32,15 @@ type Clients struct {
 	// (Services, Roles, Users, Conversations, Config, ...).
 	TwilioConversations *twconv.ApiService
 	// TwilioAssistants is the source assistants.twilio.com/v1 API
-	// (Assistants, Tools, Knowledge, Policies, ...).
-	TwilioAssistants *twasst.ApiService
+	// (Assistants, Tools, Knowledge, ...), read by the in-repo
+	// assistantsReader over the Twilio HTTP client.
+	TwilioAssistants assistantsSource
+	// TwilioRoutesV2 is the source routes.twilio.com/v2 API (phone-number
+	// and SIP-domain inbound processing regions).
+	TwilioRoutesV2 *twroutes.ApiService
+	// TwilioVoiceV2 is the source voice.twilio.com/v2 API (recording
+	// configurations).
+	TwilioVoiceV2 *twvoicev2.ApiService
 	// VoiceML is the destination, via the official voiceml-go-sdk.
 	VoiceML *voiceml.Client
 }
@@ -104,7 +112,9 @@ func NewClients(cfg config.Config) (*Clients, error) {
 		TwilioMessaging:     src.MessagingV1,
 		TwilioVoice:         src.VoiceV1,
 		TwilioConversations: src.ConversationsV1,
-		TwilioAssistants:    src.AssistantsV1,
+		TwilioAssistants:    newAssistantsReader(src.RequestHandler),
+		TwilioRoutesV2:      src.RoutesV2,
+		TwilioVoiceV2:       src.VoiceV2,
 		VoiceML:             dst,
 	}, nil
 }

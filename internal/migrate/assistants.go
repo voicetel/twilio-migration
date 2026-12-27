@@ -5,18 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 
-	twasst "github.com/twilio/twilio-go/rest/assistants/v1"
 	voiceml "github.com/voicetel/voiceml-go-sdk"
 )
 
-// assistantsSource is the slice of twilio-go used to read the Assistants
-// product's configuration surface.
+// assistantsSource is the slice of the Twilio Assistants v1 API used to read
+// the product's configuration surface. It is implemented in-repo by
+// assistantsReader because twilio-go v1.31.0 removed its generated package.
 type assistantsSource interface {
-	ListAssistants(params *twasst.ListAssistantsParams) ([]twasst.AssistantsV1Assistant, error)
-	ListTools(params *twasst.ListToolsParams) ([]twasst.AssistantsV1Tool, error)
-	ListKnowledge(params *twasst.ListKnowledgeParams) ([]twasst.AssistantsV1Knowledge, error)
-	ListToolsByAssistant(assistantID string, params *twasst.ListToolsByAssistantParams) ([]twasst.AssistantsV1Tool, error)
-	ListKnowledgeByAssistant(assistantID string, params *twasst.ListKnowledgeByAssistantParams) ([]twasst.AssistantsV1Knowledge, error)
+	ListAssistants() ([]assistant, error)
+	ListTools() ([]assistantTool, error)
+	ListKnowledge() ([]assistantKnowledge, error)
+	ListToolsByAssistant(assistantID string) ([]assistantTool, error)
+	ListKnowledgeByAssistant(assistantID string) ([]assistantKnowledge, error)
 }
 
 // assistantsDest is the slice of voiceml-go-sdk used to read/write the
@@ -70,7 +70,7 @@ func (Assistants) Migrate(ctx context.Context, c *Clients, opts Options) (Result
 func migrateAssistants(ctx context.Context, src assistantsSource, dst assistantsDest, opts Options) (Result, error) {
 	res := Result{Resource: "assistants"}
 
-	assistants, err := src.ListAssistants(&twasst.ListAssistantsParams{})
+	assistants, err := src.ListAssistants()
 	if err != nil {
 		return res, fmt.Errorf("list Twilio assistants: %w", err)
 	}
@@ -96,14 +96,14 @@ func migrateAssistants(ctx context.Context, src assistantsSource, dst assistants
 	}
 
 	for _, a := range assistants {
-		newAssistantID, ok := assistantIDByOldID[a.Id]
+		newAssistantID, ok := assistantIDByOldID[a.ID]
 		if !ok {
 			continue
 		}
-		if err := migrateAsstToolAttachments(ctx, src, dst, a.Id, a.Name, newAssistantID, toolIDByName, &res); err != nil {
+		if err := migrateAsstToolAttachments(ctx, src, dst, a.ID, a.Name, newAssistantID, toolIDByName, &res); err != nil {
 			return res, err
 		}
-		if err := migrateAsstKnowledgeAttachments(ctx, src, dst, a.Id, a.Name, newAssistantID, knowledgeIDByName, &res); err != nil {
+		if err := migrateAsstKnowledgeAttachments(ctx, src, dst, a.ID, a.Name, newAssistantID, knowledgeIDByName, &res); err != nil {
 			return res, err
 		}
 	}
@@ -128,7 +128,7 @@ func customerAIFields(m map[string]interface{}) *voiceml.AssistantsV1CustomerAI 
 
 // migrateAsstAssistants migrates Assistants, idempotent by name. Returns a
 // Twilio-ID→VoiceML-ID map for the attachment phase.
-func migrateAsstAssistants(ctx context.Context, assistants []twasst.AssistantsV1Assistant, dst assistantsDest, opts Options, res *Result) (map[string]string, error) {
+func migrateAsstAssistants(ctx context.Context, assistants []assistant, dst assistantsDest, opts Options, res *Result) (map[string]string, error) {
 	existing, err := dst.ListAssistants(ctx, voiceml.ListAssistantsParams{})
 	if err != nil {
 		return nil, fmt.Errorf("list VoiceML assistants: %w", err)
@@ -178,7 +178,7 @@ func migrateAsstAssistants(ctx context.Context, assistants []twasst.AssistantsV1
 			idByName[a.Name] = deref(created.ID)
 			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusCreated})
 		}
-		idByOldID[a.Id] = idByName[a.Name]
+		idByOldID[a.ID] = idByName[a.Name]
 	}
 	return idByOldID, nil
 }
@@ -186,7 +186,7 @@ func migrateAsstAssistants(ctx context.Context, assistants []twasst.AssistantsV1
 // migrateAsstTools migrates standalone Tools, idempotent by name. Returns a
 // name→new-ID map for the attachment phase.
 func migrateAsstTools(ctx context.Context, src assistantsSource, dst assistantsDest, opts Options, res *Result) (map[string]string, error) {
-	tools, err := src.ListTools(&twasst.ListToolsParams{})
+	tools, err := src.ListTools()
 	if err != nil {
 		return nil, fmt.Errorf("list Twilio tools: %w", err)
 	}
@@ -241,7 +241,7 @@ func migrateAsstTools(ctx context.Context, src assistantsSource, dst assistantsD
 // migrateAsstKnowledge migrates standalone Knowledge sources, idempotent by
 // name. Returns a name→new-ID map for the attachment phase.
 func migrateAsstKnowledge(ctx context.Context, src assistantsSource, dst assistantsDest, opts Options, res *Result) (map[string]string, error) {
-	sources, err := src.ListKnowledge(&twasst.ListKnowledgeParams{})
+	sources, err := src.ListKnowledge()
 	if err != nil {
 		return nil, fmt.Errorf("list Twilio knowledge: %w", err)
 	}
@@ -300,7 +300,7 @@ func migrateAsstKnowledge(ctx context.Context, src assistantsSource, dst assista
 // migrateAsstToolAttachments attaches the already-migrated Tools that a
 // Twilio assistant has to the corresponding new VoiceML assistant.
 func migrateAsstToolAttachments(ctx context.Context, src assistantsSource, dst assistantsDest, twilioAssistantID, assistantLabel, newAssistantID string, toolIDByName map[string]string, res *Result) error {
-	tools, err := src.ListToolsByAssistant(twilioAssistantID, &twasst.ListToolsByAssistantParams{})
+	tools, err := src.ListToolsByAssistant(twilioAssistantID)
 	if err != nil {
 		return fmt.Errorf("list Twilio tools for assistant %s: %w", assistantLabel, err)
 	}
@@ -337,7 +337,7 @@ func migrateAsstToolAttachments(ctx context.Context, src assistantsSource, dst a
 // sources that a Twilio assistant has to the corresponding new VoiceML
 // assistant.
 func migrateAsstKnowledgeAttachments(ctx context.Context, src assistantsSource, dst assistantsDest, twilioAssistantID, assistantLabel, newAssistantID string, knowledgeIDByName map[string]string, res *Result) error {
-	sources, err := src.ListKnowledgeByAssistant(twilioAssistantID, &twasst.ListKnowledgeByAssistantParams{})
+	sources, err := src.ListKnowledgeByAssistant(twilioAssistantID)
 	if err != nil {
 		return fmt.Errorf("list Twilio knowledge for assistant %s: %w", assistantLabel, err)
 	}
