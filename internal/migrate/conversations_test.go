@@ -3,9 +3,13 @@ package migrate
 import (
 	"context"
 	"errors"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	twconv "github.com/twilio/twilio-go/rest/conversations/v1"
+	twmsg "github.com/twilio/twilio-go/rest/messaging/v1"
 	voiceml "github.com/voicetel/voiceml-go-sdk"
 )
 
@@ -114,26 +118,37 @@ type fakeConvDest struct {
 	createdConfigAddrs   []voiceml.CreateConfigAddressRequest
 	updatedConfig        *voiceml.UpdateConfigurationRequest
 	updatedConfigWebhook *voiceml.UpdateConfigurationWebhookRequest
+	updatedConversations map[string]voiceml.UpdateConversationRequest
+
+	configuration voiceml.ConversationsV1Configuration
+	// meta is returned with the first page of every list.
+	meta voiceml.VoiceV1Meta
+	// messagesBeforeErr is how many messages are created before
+	// createMessageErr applies.
+	messagesBeforeErr int
+	// calls names the write calls in order.
+	calls []string
 
 	listServiceErr, createServiceErr,
 	listRoleErr, createRoleErr,
 	listUserErr, createUserErr,
-	listConvErr, createConvErr,
+	listConvErr, createConvErr, updateConvErr,
 	listParticipantErr, createParticipantErr,
 	listMessageErr, createMessageErr,
 	listWebhookErr, createWebhookErr,
 	listConfigAddrErr, createConfigAddrErr,
 	fetchConfigErr, updateConfigErr,
-	fetchConfigWebhookErr, updateConfigWebhookErr error
+	updateConfigWebhookErr error
 }
 
 func (f *fakeConvDest) ListServices(context.Context, voiceml.V1PageParams) (*voiceml.ConversationsV1ChatServiceList, error) {
 	if f.listServiceErr != nil {
 		return nil, f.listServiceErr
 	}
-	return &voiceml.ConversationsV1ChatServiceList{Services: f.existingServices}, nil
+	return &voiceml.ConversationsV1ChatServiceList{Services: f.existingServices, Meta: f.meta}, nil
 }
 func (f *fakeConvDest) CreateService(_ context.Context, p voiceml.CreateServiceRequest) (*voiceml.ConversationsV1ChatService, error) {
+	f.calls = append(f.calls, "CreateService")
 	if f.createServiceErr != nil {
 		return nil, f.createServiceErr
 	}
@@ -144,9 +159,10 @@ func (f *fakeConvDest) ListRoles(context.Context, voiceml.V1PageParams) (*voicem
 	if f.listRoleErr != nil {
 		return nil, f.listRoleErr
 	}
-	return &voiceml.ConversationsV1RoleList{Roles: f.existingRoles}, nil
+	return &voiceml.ConversationsV1RoleList{Roles: f.existingRoles, Meta: f.meta}, nil
 }
 func (f *fakeConvDest) CreateRole(_ context.Context, p voiceml.CreateRoleRequest) (*voiceml.ConversationsV1Role, error) {
+	f.calls = append(f.calls, "CreateRole")
 	if f.createRoleErr != nil {
 		return nil, f.createRoleErr
 	}
@@ -157,9 +173,10 @@ func (f *fakeConvDest) ListUsers(context.Context, voiceml.V1PageParams) (*voicem
 	if f.listUserErr != nil {
 		return nil, f.listUserErr
 	}
-	return &voiceml.ConversationsV1UserList{Users: f.existingUsers}, nil
+	return &voiceml.ConversationsV1UserList{Users: f.existingUsers, Meta: f.meta}, nil
 }
 func (f *fakeConvDest) CreateUser(_ context.Context, p voiceml.CreateUserRequest) (*voiceml.ConversationsV1User, error) {
+	f.calls = append(f.calls, "CreateUser")
 	if f.createUserErr != nil {
 		return nil, f.createUserErr
 	}
@@ -170,22 +187,35 @@ func (f *fakeConvDest) ListConversations(context.Context, voiceml.V1PageParams) 
 	if f.listConvErr != nil {
 		return nil, f.listConvErr
 	}
-	return &voiceml.ConversationsV1ConversationList{Conversations: f.existingConversations}, nil
+	return &voiceml.ConversationsV1ConversationList{Conversations: f.existingConversations, Meta: f.meta}, nil
 }
 func (f *fakeConvDest) CreateConversation(_ context.Context, p voiceml.CreateConversationRequest) (*voiceml.ConversationsV1Conversation, error) {
+	f.calls = append(f.calls, "CreateConversation")
 	if f.createConvErr != nil {
 		return nil, f.createConvErr
 	}
 	f.createdConversations = append(f.createdConversations, p)
-	return &voiceml.ConversationsV1Conversation{Sid: strp("CHnewconv"), FriendlyName: p.FriendlyName, UniqueName: p.UniqueName}, nil
+	return &voiceml.ConversationsV1Conversation{Sid: strp("new:" + deref(p.UniqueName) + deref(p.FriendlyName)), FriendlyName: p.FriendlyName, UniqueName: p.UniqueName}, nil
+}
+func (f *fakeConvDest) UpdateConversation(_ context.Context, convSid string, p voiceml.UpdateConversationRequest) (*voiceml.ConversationsV1Conversation, error) {
+	f.calls = append(f.calls, "UpdateConversation")
+	if f.updateConvErr != nil {
+		return nil, f.updateConvErr
+	}
+	if f.updatedConversations == nil {
+		f.updatedConversations = map[string]voiceml.UpdateConversationRequest{}
+	}
+	f.updatedConversations[convSid] = p
+	return &voiceml.ConversationsV1Conversation{Sid: &convSid}, nil
 }
 func (f *fakeConvDest) ListParticipants(_ context.Context, convSid string, _ voiceml.V1PageParams) (*voiceml.ConversationsV1ConversationParticipantList, error) {
 	if f.listParticipantErr != nil {
 		return nil, f.listParticipantErr
 	}
-	return &voiceml.ConversationsV1ConversationParticipantList{Participants: f.existingParticipants[convSid]}, nil
+	return &voiceml.ConversationsV1ConversationParticipantList{Participants: f.existingParticipants[convSid], Meta: f.meta}, nil
 }
 func (f *fakeConvDest) CreateParticipant(_ context.Context, convSid string, p voiceml.CreateParticipantRequest) (*voiceml.ConversationsV1ConversationParticipant, error) {
+	f.calls = append(f.calls, "CreateParticipant")
 	if f.createParticipantErr != nil {
 		return nil, f.createParticipantErr
 	}
@@ -199,10 +229,11 @@ func (f *fakeConvDest) ListMessages(_ context.Context, convSid string, _ voiceml
 	if f.listMessageErr != nil {
 		return nil, f.listMessageErr
 	}
-	return &voiceml.ConversationsV1ConversationMessageList{Messages: f.existingMessages[convSid]}, nil
+	return &voiceml.ConversationsV1ConversationMessageList{Messages: f.existingMessages[convSid], Meta: f.meta}, nil
 }
 func (f *fakeConvDest) CreateMessage(_ context.Context, convSid string, p voiceml.CreateMessageRequest) (*voiceml.ConversationsV1ConversationMessage, error) {
-	if f.createMessageErr != nil {
+	f.calls = append(f.calls, "CreateMessage")
+	if f.createMessageErr != nil && len(f.createdMessages[convSid]) >= f.messagesBeforeErr {
 		return nil, f.createMessageErr
 	}
 	if f.createdMessages == nil {
@@ -215,9 +246,10 @@ func (f *fakeConvDest) ListScopedWebhooks(_ context.Context, convSid string, _ v
 	if f.listWebhookErr != nil {
 		return nil, f.listWebhookErr
 	}
-	return &voiceml.ConversationsV1ConversationScopedWebhookList{Webhooks: f.existingWebhooks[convSid]}, nil
+	return &voiceml.ConversationsV1ConversationScopedWebhookList{Webhooks: f.existingWebhooks[convSid], Meta: f.meta}, nil
 }
 func (f *fakeConvDest) CreateScopedWebhook(_ context.Context, convSid string, p voiceml.CreateScopedWebhookRequest) (*voiceml.ConversationsV1ConversationScopedWebhook, error) {
+	f.calls = append(f.calls, "CreateScopedWebhook")
 	if f.createWebhookErr != nil {
 		return nil, f.createWebhookErr
 	}
@@ -231,9 +263,10 @@ func (f *fakeConvDest) ListConfigAddresses(context.Context, voiceml.V1PageParams
 	if f.listConfigAddrErr != nil {
 		return nil, f.listConfigAddrErr
 	}
-	return &voiceml.ConversationsV1ConfigAddressList{AddressConfigurations: f.existingConfigAddrs}, nil
+	return &voiceml.ConversationsV1ConfigAddressList{AddressConfigurations: f.existingConfigAddrs, Meta: f.meta}, nil
 }
 func (f *fakeConvDest) CreateConfigAddress(_ context.Context, p voiceml.CreateConfigAddressRequest) (*voiceml.ConversationsV1ConfigAddress, error) {
+	f.calls = append(f.calls, "CreateConfigAddress")
 	if f.createConfigAddrErr != nil {
 		return nil, f.createConfigAddrErr
 	}
@@ -244,22 +277,18 @@ func (f *fakeConvDest) FetchConfiguration(context.Context) (*voiceml.Conversatio
 	if f.fetchConfigErr != nil {
 		return nil, f.fetchConfigErr
 	}
-	return &voiceml.ConversationsV1Configuration{}, nil
+	return &f.configuration, nil
 }
 func (f *fakeConvDest) UpdateConfiguration(_ context.Context, p voiceml.UpdateConfigurationRequest) (*voiceml.ConversationsV1Configuration, error) {
+	f.calls = append(f.calls, "UpdateConfiguration")
 	if f.updateConfigErr != nil {
 		return nil, f.updateConfigErr
 	}
 	f.updatedConfig = &p
 	return &voiceml.ConversationsV1Configuration{}, nil
 }
-func (f *fakeConvDest) FetchConfigurationWebhook(context.Context) (*voiceml.ConversationsV1ConfigurationWebhook, error) {
-	if f.fetchConfigWebhookErr != nil {
-		return nil, f.fetchConfigWebhookErr
-	}
-	return &voiceml.ConversationsV1ConfigurationWebhook{}, nil
-}
 func (f *fakeConvDest) UpdateConfigurationWebhook(_ context.Context, p voiceml.UpdateConfigurationWebhookRequest) (*voiceml.ConversationsV1ConfigurationWebhook, error) {
+	f.calls = append(f.calls, "UpdateConfigurationWebhook")
 	if f.updateConfigWebhookErr != nil {
 		return nil, f.updateConfigWebhookErr
 	}
@@ -267,44 +296,94 @@ func (f *fakeConvDest) UpdateConfigurationWebhook(_ context.Context, p voiceml.U
 	return &voiceml.ConversationsV1ConfigurationWebhook{}, nil
 }
 
-// --- full success-path test ---
+// runConv migrates src to dst, with no messaging services on either side and no
+// list longer than one page.
+func runConv(src conversationsSource, dst *fakeConvDest, opts Options) (Result, error) {
+	return migrateConversations(context.Background(), convClients{
+		src: src, dst: dst, msgSrc: fakeMsgSource{}, msgDst: &fakeMsgDest{}, pager: jsonPager{},
+	}, opts)
+}
 
+func mustRunConv(t *testing.T, src conversationsSource, dst *fakeConvDest, opts Options) Result {
+	t.Helper()
+	res, err := runConv(src, dst, opts)
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	return res
+}
+
+// itemOf returns the item with the ID, which must be there exactly once.
+func itemOf(t *testing.T, res Result, id string) ItemResult {
+	t.Helper()
+	var found []ItemResult
+	for _, it := range res.Items {
+		if it.ID == id {
+			found = append(found, it)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("%d item(s) %q, want one, in %+v", len(found), id, res.Items)
+	}
+	return found[0]
+}
+
+func wantItem(t *testing.T, res Result, id string, status ItemStatus, detail string) {
+	t.Helper()
+	it := itemOf(t, res, id)
+	if it.Status != status || !strings.Contains(it.Detail, detail) {
+		t.Errorf("item %q = %s %q, want %s with detail containing %q", id, it.Status, it.Detail, status, detail)
+	}
+}
+
+func jsonObject(m map[string]any) *interface{} {
+	v := interface{}(m)
+	return &v
+}
+
+func smsParticipant(address, proxy string) twconv.ConversationsV1ConversationParticipant {
+	return twconv.ConversationsV1ConversationParticipant{
+		MessagingBinding: jsonObject(map[string]any{"type": "sms", "address": address, "proxy_address": proxy}),
+	}
+}
+
+// fullConvSource is an account with one of everything. "support" is a chat
+// conversation, "texts" has an SMS participant.
 func fullConvSource() fakeConvSource {
-	webBinding := interface{}(map[string]interface{}{"address": "+15551234567"})
-	webhookCfg := interface{}(map[string]interface{}{"url": "https://example.com/hook", "method": "POST", "flow_sid": "FWxxx"})
 	return fakeConvSource{
-		services: []twconv.ConversationsV1Service{{Sid: strp("ISold"), FriendlyName: strp("Support")}},
+		services: []twconv.ConversationsV1Service{{Sid: strp("ISold"), FriendlyName: strp("Default Conversations Service")}},
 		roles:    []twconv.ConversationsV1Role{{Sid: strp("RLold"), FriendlyName: strp("admin"), Type: strp("conversation"), Permissions: &[]string{"sendMessage"}}},
-		users: []twconv.ConversationsV1User{
-			{Identity: strp("alice"), FriendlyName: strp("Alice"), RoleSid: strp("RLold")},
-		},
+		users:    []twconv.ConversationsV1User{{Identity: strp("alice"), FriendlyName: strp("Alice"), RoleSid: strp("RLold")}},
 		conversations: []twconv.ConversationsV1Conversation{
-			{Sid: strp("CHold1"), UniqueName: strp("support-thread")},
-			{Sid: strp("CHold2"), FriendlyName: strp("No unique name")},
+			{Sid: strp("CH1"), UniqueName: strp("support"), State: strp("active")},
+			{Sid: strp("CH2"), FriendlyName: strp("texts")},
 		},
 		participants: map[string][]twconv.ConversationsV1ConversationParticipant{
-			"CHold1": {
-				{Identity: strp("alice"), RoleSid: strp("RLold")},
-				{MessagingBinding: &webBinding},
-			},
+			"CH1": {{Identity: strp("alice"), RoleSid: strp("RLold")}},
+			"CH2": {smsParticipant("+15551234567", "+15559876543")},
 		},
 		messages: map[string][]twconv.ConversationsV1ConversationMessage{
-			"CHold1": {{Author: strp("alice"), Body: strp("hi")}},
+			"CH1": {{Author: strp("alice"), Body: strp("hi")}},
+			"CH2": {{Author: strp("+15551234567"), Body: strp("hello")}},
 		},
 		webhooks: map[string][]twconv.ConversationsV1ConversationScopedWebhook{
-			"CHold1": {{Target: strp("webhook"), Configuration: &webhookCfg}},
+			"CH1": {{Target: strp("webhook"), Configuration: jsonObject(map[string]any{
+				"url": "https://example.com/hook", "method": "POST", "filters": []any{"onMessageAdded"},
+			})}},
 		},
-		configAddrs: []twconv.ConversationsV1ConfigurationAddress{
-			{Type: strp("sms"), Address: strp("+15559876543"), FriendlyName: strp("Main line")},
-		},
+		configAddrs: []twconv.ConversationsV1ConfigurationAddress{{
+			Type: strp("sms"), Address: strp("+15559876543"), FriendlyName: strp("Main line"), AddressCountry: strp("US"),
+			AutoCreation: jsonObject(map[string]any{"enabled": true, "type": "default", "conversation_service_sid": "ISold"}),
+		}},
 		configuration: &twconv.ConversationsV1Configuration{
-			DefaultInactiveTimer: strp("PT1H"),
-			DefaultClosedTimer:   strp("PT24H"),
+			DefaultChatServiceSid: strp("ISold"),
+			DefaultInactiveTimer:  strp("PT1H"),
+			DefaultClosedTimer:    strp(""),
 		},
 		configWebhook: &twconv.ConversationsV1ConfigurationWebhook{
 			Method:         strp("POST"),
 			Filters:        &[]string{"onMessageAdded"},
-			PreWebhookUrl:  strp("https://example.com/pre"),
+			PreWebhookUrl:  strp(""),
 			PostWebhookUrl: strp("https://example.com/post"),
 			Target:         strp("webhook"),
 		},
@@ -313,346 +392,536 @@ func fullConvSource() fakeConvSource {
 
 func TestMigrateConversations_FullSuccess(t *testing.T) {
 	dst := &fakeConvDest{}
-	res, err := migrateConversations(context.Background(), fullConvSource(), dst, Options{})
-	if err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if len(dst.createdServices) != 1 || dst.createdServices[0].FriendlyName != "Support" {
-		t.Errorf("service not created: %+v", dst.createdServices)
-	}
-	if len(dst.createdRoles) != 1 || dst.createdRoles[0].Type != "conversation" || len(dst.createdRoles[0].Permission) != 1 {
-		t.Errorf("role not created: %+v", dst.createdRoles)
-	}
-	if len(dst.createdUsers) != 1 || dst.createdUsers[0].Identity != "alice" || dst.createdUsers[0].RoleSid == nil || *dst.createdUsers[0].RoleSid != "RLnew" {
-		t.Errorf("user not created or role not bridged: %+v", dst.createdUsers)
-	}
-	if len(dst.createdConversations) != 2 {
-		t.Errorf("conversations not created: %+v", dst.createdConversations)
-	}
-	if len(dst.createdParticipants["CHnewconv"]) != 2 {
-		t.Errorf("participants not created: %+v", dst.createdParticipants)
-	}
-	if dst.createdParticipants["CHnewconv"][0].RoleSid == nil || *dst.createdParticipants["CHnewconv"][0].RoleSid != "RLnew" {
-		t.Errorf("participant role not bridged: %+v", dst.createdParticipants["CHnewconv"][0])
-	}
-	if len(dst.createdMessages["CHnewconv"]) != 1 || dst.createdMessages["CHnewconv"][0].Body == nil || *dst.createdMessages["CHnewconv"][0].Body != "hi" {
-		t.Errorf("message not created: %+v", dst.createdMessages)
-	}
-	if len(dst.createdWebhooks["CHnewconv"]) != 1 {
-		t.Errorf("webhook not created: %+v", dst.createdWebhooks)
-	}
-	wh := dst.createdWebhooks["CHnewconv"][0]
-	if wh.ConfigurationURL == nil || *wh.ConfigurationURL != "https://example.com/hook" || wh.ConfigurationMethod == nil || *wh.ConfigurationMethod != "POST" {
-		t.Errorf("webhook config not extracted: %+v", wh)
-	}
-	if len(dst.createdConfigAddrs) != 1 || dst.createdConfigAddrs[0].Address != "+15559876543" {
-		t.Errorf("config address not created: %+v", dst.createdConfigAddrs)
-	}
-	if dst.updatedConfig == nil || dst.updatedConfig.DefaultInactiveTimer == nil || *dst.updatedConfig.DefaultInactiveTimer != "PT1H" {
-		t.Errorf("configuration not synced: %+v", dst.updatedConfig)
-	}
-	if dst.updatedConfigWebhook == nil || dst.updatedConfigWebhook.Method == nil || *dst.updatedConfigWebhook.Method != "POST" {
-		t.Errorf("configuration webhook not synced: %+v", dst.updatedConfigWebhook)
-	}
+	res := mustRunConv(t, fullConvSource(), dst, Options{})
 	if res.HasFailures() {
 		t.Errorf("expected no failures, got %+v", res.Items)
+	}
+
+	for name, c := range map[string]struct{ got, want any }{
+		"services": {dst.createdServices, []voiceml.CreateServiceRequest{{FriendlyName: "Default Conversations Service"}}},
+		"configuration": {dst.updatedConfig, &voiceml.UpdateConfigurationRequest{
+			DefaultChatServiceSid: strp("CHnew"), DefaultInactiveTimer: strp("PT1H"),
+		}},
+		"configuration webhook": {dst.updatedConfigWebhook, &voiceml.UpdateConfigurationWebhookRequest{
+			Method: strp("POST"), Filters: []string{"onMessageAdded"}, PostWebhookURL: strp("https://example.com/post"), Target: strp("webhook"),
+		}},
+		"roles": {dst.createdRoles, []voiceml.CreateRoleRequest{{FriendlyName: "admin", Type: "conversation", Permission: []string{"sendMessage"}}}},
+		"users": {dst.createdUsers, []voiceml.CreateUserRequest{{Identity: "alice", FriendlyName: strp("Alice"), RoleSid: strp("RLnew")}}},
+		"conversations": {dst.createdConversations, []voiceml.CreateConversationRequest{
+			{UniqueName: strp("support")}, {FriendlyName: strp("texts")},
+		}},
+		"participants": {dst.createdParticipants, map[string][]voiceml.CreateParticipantRequest{
+			"new:support": {{Identity: strp("alice"), RoleSid: strp("RLnew")}},
+			"new:texts":   {{MessagingBindingAddress: strp("+15551234567"), MessagingBindingProxyAddress: strp("+15559876543")}},
+		}},
+		"messages": {dst.createdMessages, map[string][]voiceml.CreateMessageRequest{
+			"new:support": {{Author: strp("alice"), Body: strp("hi")}},
+		}},
+		"webhooks": {dst.createdWebhooks, map[string][]voiceml.CreateScopedWebhookRequest{
+			"new:support": {{Target: "webhook", ConfigurationURL: strp("https://example.com/hook"), ConfigurationMethod: strp("POST"), ConfigurationFilters: []string{"onMessageAdded"}}},
+		}},
+		"config addresses": {dst.createdConfigAddrs, []voiceml.CreateConfigAddressRequest{{
+			Type: "sms", Address: "+15559876543", FriendlyName: strp("Main line"), AddressCountry: strp("US"),
+			AutoCreationEnabled: voiceml.Bool(true), AutoCreationType: strp("default"),
+		}}},
+	} {
+		if !reflect.DeepEqual(c.got, c.want) {
+			t.Errorf("%s = %+v, want %+v", name, c.got, c.want)
+		}
+	}
+	// The default Service decides where the roles and all that follows go.
+	if want := []string{"CreateService", "UpdateConfiguration", "UpdateConfigurationWebhook", "CreateRole"}; !slices.Equal(dst.calls[:4], want) {
+		t.Errorf("first writes = %v, want %v", dst.calls[:4], want)
 	}
 }
 
 func TestMigrateConversations_DryRun(t *testing.T) {
 	dst := &fakeConvDest{}
-	res, err := migrateConversations(context.Background(), fullConvSource(), dst, Options{DryRun: true})
-	if err != nil {
-		t.Fatalf("migrate: %v", err)
+	res := mustRunConv(t, fullConvSource(), dst, Options{DryRun: true})
+	if len(dst.calls) != 0 {
+		t.Errorf("dry run must not write: %v", dst.calls)
 	}
-	if len(dst.createdServices)+len(dst.createdRoles)+len(dst.createdUsers)+len(dst.createdConversations)+len(dst.createdConfigAddrs) != 0 {
-		t.Errorf("dry run must not create: %+v", dst)
+	for _, id := range []string{
+		"service Default Conversations Service", "configuration", "configuration-webhook", "role admin", "user alice",
+		"conversation support", "participant alice (support)", "messages (support)", "webhook webhook https://example.com/hook (support)",
+		"conversation texts", "participant +15551234567 (texts)", "config-address +15559876543 (sms)",
+	} {
+		wantItem(t, res, id, StatusPlanned, "")
 	}
-	if dst.updatedConfig != nil || dst.updatedConfigWebhook != nil {
-		t.Errorf("dry run must not update configuration: %+v / %+v", dst.updatedConfig, dst.updatedConfigWebhook)
-	}
-	if res.Count(StatusPlanned) == 0 {
-		t.Errorf("expected planned items, got %+v", res.Items)
-	}
-}
-
-// --- empty-key / empty-name failures ---
-
-func TestMigrateConversations_EmptyNames(t *testing.T) {
-	src := fakeConvSource{
-		services:      []twconv.ConversationsV1Service{{Sid: strp("IS1")}},
-		roles:         []twconv.ConversationsV1Role{{Sid: strp("RL1")}},
-		users:         []twconv.ConversationsV1User{{Sid: strp("US1")}},
-		conversations: []twconv.ConversationsV1Conversation{{Sid: strp("CH1")}},
-		configAddrs:   []twconv.ConversationsV1ConfigurationAddress{{Sid: strp("IG1")}},
-	}
-	res, err := migrateConversations(context.Background(), src, &fakeConvDest{}, Options{})
-	if err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if res.Count(StatusFailed) != 5 {
-		t.Errorf("expected 5 failed items (service/role/user/conversation/config-address), got %d: %+v", res.Count(StatusFailed), res.Items)
+	wantItem(t, res, "messages (texts)", StatusSkipped, "SMS")
+	if len(res.Items) != 13 {
+		t.Errorf("expected 13 items, got %+v", res.Items)
 	}
 }
 
-func TestMigrateConversations_EmptyParticipantKey(t *testing.T) {
-	src := fakeConvSource{
-		conversations: []twconv.ConversationsV1Conversation{{Sid: strp("CH1"), UniqueName: strp("thread")}},
-		participants:  map[string][]twconv.ConversationsV1ConversationParticipant{"CH1": {{}}},
-	}
-	res, err := migrateConversations(context.Background(), src, &fakeConvDest{}, Options{})
-	if err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if res.Count(StatusFailed) != 1 {
-		t.Errorf("expected 1 failed participant, got %+v", res.Items)
-	}
-}
-
-func TestMigrateConversations_EmptyWebhookTarget(t *testing.T) {
-	src := fakeConvSource{
-		conversations: []twconv.ConversationsV1Conversation{{Sid: strp("CH1"), UniqueName: strp("thread")}},
-		webhooks:      map[string][]twconv.ConversationsV1ConversationScopedWebhook{"CH1": {{}}},
-	}
-	res, err := migrateConversations(context.Background(), src, &fakeConvDest{}, Options{})
-	if err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if res.Count(StatusFailed) != 1 {
-		t.Errorf("expected 1 failed webhook, got %+v", res.Items)
-	}
-}
-
-// --- skips (already present) ---
-
-func TestMigrateConversations_SkipsExisting(t *testing.T) {
+// TestMigrateConversations_ReadsEveryPage puts everything that exists on
+// VoiceML on the second page of its list, so a second run has nothing to do.
+func TestMigrateConversations_ReadsEveryPage(t *testing.T) {
 	src := fullConvSource()
-	dst := &fakeConvDest{
-		existingServices:      []voiceml.ConversationsV1ChatService{{FriendlyName: strp("Support")}},
-		existingRoles:         []voiceml.ConversationsV1Role{{Sid: strp("RLexist"), FriendlyName: strp("admin")}},
-		existingUsers:         []voiceml.ConversationsV1User{{Identity: strp("alice")}},
-		existingConversations: []voiceml.ConversationsV1Conversation{{Sid: strp("CHexist"), UniqueName: strp("support-thread")}},
-		existingConfigAddrs:   []voiceml.ConversationsV1ConfigAddress{{Type: strp("sms"), Address: strp("+15559876543")}},
-	}
-	dst.existingParticipants = map[string][]voiceml.ConversationsV1ConversationParticipant{
-		"CHexist": {{Identity: strp("alice")}, {MessagingBinding: map[string]any{"address": "+15551234567"}}},
-	}
-	dst.existingMessages = map[string][]voiceml.ConversationsV1ConversationMessage{"CHexist": {{Sid: strp("MSexist")}}}
-	dst.existingWebhooks = map[string][]voiceml.ConversationsV1ConversationScopedWebhook{"CHexist": {{Target: strp("webhook")}}}
-
-	res, err := migrateConversations(context.Background(), src, dst, Options{})
+	src.conversations = src.conversations[:1]
+	dst := &fakeConvDest{meta: nextMeta("p2")}
+	res, err := migrateConversations(context.Background(), convClients{
+		src: src, dst: dst, msgSrc: fakeMsgSource{}, msgDst: &fakeMsgDest{},
+		pager: jsonPager{"p2": `{
+			"services": [{"sid":"IS1","friendly_name":"Default Conversations Service"}],
+			"roles": [{"sid":"RL1","friendly_name":"admin","type":"conversation"}],
+			"users": [{"identity":"alice"}],
+			"conversations": [{"sid":"CHthere","unique_name":"support"}],
+			"participants": [{"identity":"alice"}],
+			"messages": [{"sid":"IM1"}],
+			"webhooks": [{"target":"webhook","configuration":{"url":"https://example.com/hook"}}],
+			"address_configurations": [{"type":"sms","address":"+15559876543"}]
+		}`},
+	}, Options{})
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if len(dst.createdServices)+len(dst.createdRoles)+len(dst.createdUsers)+len(dst.createdConfigAddrs) != 0 {
-		t.Errorf("expected no creates for already-present top-level resources: %+v", dst)
+	if want := []string{"UpdateConfiguration", "UpdateConfigurationWebhook"}; !slices.Equal(dst.calls, want) {
+		t.Errorf("writes = %v, want %v", dst.calls, want)
 	}
-	// The second conversation ("No unique name") still gets created since it's a different key.
-	if len(dst.createdConversations) != 1 {
-		t.Errorf("expected exactly 1 new conversation, got %+v", dst.createdConversations)
-	}
-	if len(dst.createdParticipants["CHexist"]) != 0 {
-		t.Errorf("expected no new participants against the matched existing conversation: %+v", dst.createdParticipants)
-	}
-	if len(dst.createdMessages["CHexist"]) != 0 {
-		t.Errorf("expected messages skipped (existing count >= source count): %+v", dst.createdMessages)
-	}
-	if len(dst.createdWebhooks["CHexist"]) != 0 {
-		t.Errorf("expected webhook skipped: %+v", dst.createdWebhooks)
-	}
-	if res.Count(StatusSkipped) == 0 {
-		t.Errorf("expected skipped items, got %+v", res.Items)
+	if res.Count(StatusSkipped) != 8 || res.HasFailures() {
+		t.Errorf("expected 8 skipped items, got %+v", res.Items)
 	}
 }
 
-// TestMigrateConversations_ExistingConversationKeyedByFriendlyName covers
-// the branch where an EXISTING VoiceML conversation has no UniqueName and
-// its key falls back to FriendlyName (the source's second conversation
-// matches it and is skipped instead of created).
-func TestMigrateConversations_ExistingConversationKeyedByFriendlyName(t *testing.T) {
-	src := fakeConvSource{
-		conversations: []twconv.ConversationsV1Conversation{{Sid: strp("CH1"), FriendlyName: strp("No unique name")}},
-	}
-	dst := &fakeConvDest{
-		existingConversations: []voiceml.ConversationsV1Conversation{{Sid: strp("CHexist"), FriendlyName: strp("No unique name")}},
-	}
-	res, err := migrateConversations(context.Background(), src, dst, Options{})
-	if err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if len(dst.createdConversations) != 0 {
-		t.Errorf("expected the conversation to match by friendly name and be skipped, got %+v", dst.createdConversations)
-	}
-	if res.Items[0].Status != StatusSkipped {
-		t.Errorf("expected the conversation item to be skipped, got %+v", res.Items[0])
-	}
-}
+// --- messages are never replayed to people outside the platform ---
 
-// TestMigrateConversations_DryRunCascadeAgainstExisting covers the
-// DryRun-planned branches inside migrateConvParticipants and
-// migrateConvWebhooks specifically: those only fire when the conversation
-// itself already exists (so newSID is populated even under DryRun) and the
-// nested resource is new. A brand-new conversation under DryRun never gets a
-// SID, so its cascade never runs at all (see TestMigrateConversations_DryRun).
-func TestMigrateConversations_DryRunCascadeAgainstExisting(t *testing.T) {
-	src := fakeConvSource{
-		conversations: []twconv.ConversationsV1Conversation{{Sid: strp("CH1"), UniqueName: strp("thread")}},
-		participants:  map[string][]twconv.ConversationsV1ConversationParticipant{"CH1": {{Identity: strp("bob")}}},
-		webhooks:      map[string][]twconv.ConversationsV1ConversationScopedWebhook{"CH1": {{Target: strp("webhook")}}},
-	}
-	dst := &fakeConvDest{
-		existingConversations: []voiceml.ConversationsV1Conversation{{Sid: strp("CHexist"), UniqueName: strp("thread")}},
-	}
-	res, err := migrateConversations(context.Background(), src, dst, Options{DryRun: true})
-	if err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if res.Count(StatusPlanned) < 2 { // participant + webhook
-		t.Errorf("expected planned participant and webhook, got %+v", res.Items)
-	}
-}
+func TestMigrateConversations_NeverReplaysToChannelParticipants(t *testing.T) {
+	message := map[string][]twconv.ConversationsV1ConversationMessage{"CH1": {{Body: strp("hi")}, {Body: strp("again")}}}
+	conversations := []twconv.ConversationsV1Conversation{{Sid: strp("CH1"), UniqueName: strp("x")}}
+	there := []voiceml.ConversationsV1Conversation{{Sid: strp("CHthere"), UniqueName: strp("x")}}
+	chat := []twconv.ConversationsV1ConversationParticipant{{Identity: strp("alice")}}
+	onSMS := map[string]any{"address": "+15551234567", "proxy_address": "+15559876543"}
 
-// --- create errors ---
-
-func TestMigrateConversations_CreateErrors(t *testing.T) {
-	src := fullConvSource()
-	dst := &fakeConvDest{
-		createServiceErr:       errors.New("x"),
-		createRoleErr:          errors.New("x"),
-		createUserErr:          errors.New("x"),
-		createConvErr:          errors.New("x"),
-		createConfigAddrErr:    errors.New("x"),
-		updateConfigErr:        errors.New("x"),
-		updateConfigWebhookErr: errors.New("x"),
-	}
-	res, err := migrateConversations(context.Background(), src, dst, Options{})
-	if err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	// service, role, user, conversation x2 (both fail to create so cascades never run), config-address, configuration, configuration-webhook
-	if res.Count(StatusFailed) < 7 {
-		t.Errorf("expected at least 7 failed items, got %d: %+v", res.Count(StatusFailed), res.Items)
-	}
-}
-
-func TestMigrateConversations_NestedCreateErrors(t *testing.T) {
-	src := fullConvSource()
-	dst := &fakeConvDest{
-		createParticipantErr: errors.New("x"),
-		createMessageErr:     errors.New("x"),
-		createWebhookErr:     errors.New("x"),
-	}
-	res, err := migrateConversations(context.Background(), src, dst, Options{})
-	if err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if res.Count(StatusFailed) < 4 { // 2 participants + 1 message + 1 webhook
-		t.Errorf("expected nested creation failures, got %d: %+v", res.Count(StatusFailed), res.Items)
-	}
-}
-
-// --- messages: dry-run planned branch specifically (already covered by DryRun test,
-// but isolate the "would create N" detail branch) ---
-
-func TestMigrateConvMessages_DryRunDetail(t *testing.T) {
-	src := fakeConvSource{messages: map[string][]twconv.ConversationsV1ConversationMessage{"CH1": {{Body: strp("hi")}}}}
-	res := &Result{}
-	if err := migrateConvMessages(context.Background(), src, &fakeConvDest{}, Options{DryRun: true}, "CH1", "thread", "CHnew", res); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	if res.Count(StatusPlanned) != 1 {
-		t.Errorf("expected 1 planned item, got %+v", res.Items)
-	}
-}
-
-// --- list error sweep ---
-
-func TestMigrateConversations_ListErrors(t *testing.T) {
-	baseSrc := func() fakeConvSource { return fullConvSource() }
-	cases := []struct {
-		name string
-		src  fakeConvSource
-		dst  *fakeConvDest
+	for _, tc := range []struct {
+		name         string
+		participants []twconv.ConversationsV1ConversationParticipant
+		dst          *fakeConvDest
+		pager        jsonPager
 	}{
-		{"twilio services", func() fakeConvSource { s := baseSrc(); s.serviceErr = errors.New("x"); return s }(), &fakeConvDest{}},
-		{"voiceml services", baseSrc(), &fakeConvDest{listServiceErr: errors.New("x")}},
-		{"twilio roles", func() fakeConvSource { s := baseSrc(); s.roleErr = errors.New("x"); return s }(), &fakeConvDest{}},
-		{"voiceml roles", baseSrc(), &fakeConvDest{listRoleErr: errors.New("x")}},
-		{"twilio users", func() fakeConvSource { s := baseSrc(); s.userErr = errors.New("x"); return s }(), &fakeConvDest{}},
-		{"voiceml users", baseSrc(), &fakeConvDest{listUserErr: errors.New("x")}},
-		{"twilio conversations", func() fakeConvSource { s := baseSrc(); s.conversationErr = errors.New("x"); return s }(), &fakeConvDest{}},
-		{"voiceml conversations", baseSrc(), &fakeConvDest{listConvErr: errors.New("x")}},
-		{"twilio participants", func() fakeConvSource { s := baseSrc(); s.participantErr = errors.New("x"); return s }(), &fakeConvDest{}},
-		{"voiceml participants", baseSrc(), &fakeConvDest{listParticipantErr: errors.New("x")}},
-		{"twilio messages", func() fakeConvSource { s := baseSrc(); s.messageErr = errors.New("x"); return s }(), &fakeConvDest{}},
-		{"voiceml messages", baseSrc(), &fakeConvDest{listMessageErr: errors.New("x")}},
-		{"twilio webhooks", func() fakeConvSource { s := baseSrc(); s.webhookErr = errors.New("x"); return s }(), &fakeConvDest{}},
-		{"voiceml webhooks", baseSrc(), &fakeConvDest{listWebhookErr: errors.New("x")}},
-		{"twilio config addresses", func() fakeConvSource { s := baseSrc(); s.configAddrErr = errors.New("x"); return s }(), &fakeConvDest{}},
-		{"voiceml config addresses", baseSrc(), &fakeConvDest{listConfigAddrErr: errors.New("x")}},
-		{"twilio configuration", func() fakeConvSource { s := baseSrc(); s.configErr = errors.New("x"); return s }(), &fakeConvDest{}},
-		{"twilio configuration webhook", func() fakeConvSource { s := baseSrc(); s.configWebhookErr = errors.New("x"); return s }(), &fakeConvDest{}},
+		{"on Twilio", []twconv.ConversationsV1ConversationParticipant{smsParticipant("+1555", "+1556")}, &fakeConvDest{}, nil},
+		{"on Twilio, and it cannot be created", []twconv.ConversationsV1ConversationParticipant{smsParticipant("+1555", "+1556")},
+			&fakeConvDest{createParticipantErr: errors.New("x")}, nil},
+		{"on another channel", []twconv.ConversationsV1ConversationParticipant{smsParticipant("whatsapp:+1555", "whatsapp:+1556")}, &fakeConvDest{}, nil},
+		{"chat identity in a group text", []twconv.ConversationsV1ConversationParticipant{
+			{Identity: strp("alice"), MessagingBinding: jsonObject(map[string]any{"projected_address": "+1555"})},
+		}, &fakeConvDest{}, nil},
+		{"only on VoiceML", chat, &fakeConvDest{
+			existingConversations: there,
+			existingParticipants:  map[string][]voiceml.ConversationsV1ConversationParticipant{"CHthere": {{Identity: strp("alice")}, {MessagingBinding: onSMS}}},
+		}, nil},
+		{"only on VoiceML, second page", chat, &fakeConvDest{existingConversations: there, meta: nextMeta("p2")},
+			jsonPager{"p2": `{"participants":[{"messaging_binding":{"address":"+15551234567"}}]}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fakeConvSource{conversations: conversations, messages: message,
+				participants: map[string][]twconv.ConversationsV1ConversationParticipant{"CH1": tc.participants}}
+			res, err := migrateConversations(context.Background(), convClients{
+				src: src, dst: tc.dst, msgSrc: fakeMsgSource{}, msgDst: &fakeMsgDest{}, pager: tc.pager,
+			}, Options{})
+			if err != nil {
+				t.Fatalf("migrate: %v", err)
+			}
+			if slices.Contains(tc.dst.calls, "CreateMessage") {
+				t.Error("a message was created, which VoiceML would send out")
+			}
+			wantItem(t, res, "messages (x)", StatusSkipped, "2 message(s) not migrated")
+		})
 	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if _, err := migrateConversations(context.Background(), c.src, c.dst, Options{}); err == nil {
-				t.Errorf("%s: want error", c.name)
+}
+
+func TestMigrateConversations_MessagesResume(t *testing.T) {
+	src := fakeConvSource{
+		conversations: []twconv.ConversationsV1Conversation{{Sid: strp("CH1"), UniqueName: strp("x")}},
+		messages: map[string][]twconv.ConversationsV1ConversationMessage{"CH1": {
+			{Body: strp("0")}, {Body: strp("1")}, {Body: strp("2"), Media: &[]interface{}{map[string]any{"sid": "ME1"}}}, {Body: strp("3")}, {Body: strp("4")},
+		}},
+	}
+	dst := &fakeConvDest{
+		existingConversations: []voiceml.ConversationsV1Conversation{{Sid: strp("CHthere"), UniqueName: strp("x")}},
+		existingMessages:      map[string][]voiceml.ConversationsV1ConversationMessage{"CHthere": {{Sid: strp("IM0")}}},
+		createMessageErr:      errors.New("boom"),
+		messagesBeforeErr:     2,
+	}
+
+	res := mustRunConv(t, src, dst, Options{DryRun: true})
+	wantItem(t, res, "messages (x)", StatusPlanned, "4 message(s) would be created")
+
+	res = mustRunConv(t, src, dst, Options{})
+	want := []voiceml.CreateMessageRequest{{Body: strp("1")}, {Body: strp("2")}}
+	if got := dst.createdMessages["CHthere"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("created %+v, want %+v", got, want)
+	}
+	wantItem(t, res, "message 1 (x)", StatusCreated, "")
+	wantItem(t, res, "message 2 (x)", StatusCreated, "without its media")
+	wantItem(t, res, "message 3 (x)", StatusFailed, "boom; 1 later message(s) held back")
+}
+
+// --- references ---
+
+func TestMigrateConversations_MessagingServices(t *testing.T) {
+	src := fakeConvSource{
+		conversations: []twconv.ConversationsV1Conversation{
+			{Sid: strp("CH1"), UniqueName: strp("ok"), MessagingServiceSid: strp("MGa")},
+			{Sid: strp("CH2"), UniqueName: strp("missing"), MessagingServiceSid: strp("MGb")},
+			{Sid: strp("CH3"), UniqueName: strp("shared"), MessagingServiceSid: strp("MGc1")},
+		},
+		configuration: &twconv.ConversationsV1Configuration{DefaultMessagingServiceSid: strp("MGa")},
+	}
+	msgSrc := fakeMsgSource{services: []twmsg.MessagingV1Service{
+		{Sid: strp("MGa"), FriendlyName: strp("A")}, {Sid: strp("MGb"), FriendlyName: strp("B")},
+		{Sid: strp("MGc1"), FriendlyName: strp("C")}, {Sid: strp("MGc2"), FriendlyName: strp("C")},
+		{Sid: strp("MGnone")},
+	}}
+	run := func(t *testing.T, existing []voiceml.MessagingService, dst *fakeConvDest, opts Options) Result {
+		t.Helper()
+		res, err := migrateConversations(context.Background(), convClients{
+			src: src, dst: dst, msgSrc: msgSrc, msgDst: &fakeMsgDest{existing: existing}, pager: jsonPager{},
+		}, opts)
+		if err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		return res
+	}
+	one := []voiceml.MessagingService{{Sid: strp("MG1"), FriendlyName: strp("A")}}
+	two := append(one, voiceml.MessagingService{Sid: strp("MG2"), FriendlyName: strp("A")})
+
+	t.Run("matched by name", func(t *testing.T) {
+		dst := &fakeConvDest{}
+		res := run(t, one, dst, Options{})
+		if got := deref(dst.updatedConfig.DefaultMessagingServiceSid); got != "MG1" {
+			t.Errorf("default messaging service = %q, want MG1", got)
+		}
+		want := []voiceml.CreateConversationRequest{{UniqueName: strp("ok"), MessagingServiceSid: strp("MG1")}}
+		if !reflect.DeepEqual(dst.createdConversations, want) {
+			t.Errorf("created %+v, want %+v", dst.createdConversations, want)
+		}
+		wantItem(t, res, "conversation missing", StatusFailed, "messaging service MGb has no match on VoiceML")
+		wantItem(t, res, "conversation shared", StatusFailed, "messaging service MGc1 has no match on VoiceML")
+	})
+	t.Run("the configured default wins among equals", func(t *testing.T) {
+		dst := &fakeConvDest{configuration: voiceml.ConversationsV1Configuration{DefaultMessagingServiceSid: strp("MG2")}}
+		run(t, two, dst, Options{})
+		if got := deref(dst.updatedConfig.DefaultMessagingServiceSid); got != "MG2" {
+			t.Errorf("default messaging service = %q, want MG2", got)
+		}
+	})
+	t.Run("equals without a default are not guessed", func(t *testing.T) {
+		dst := &fakeConvDest{}
+		res := run(t, two, dst, Options{})
+		if len(dst.createdConversations) != 0 || dst.updatedConfig.DefaultMessagingServiceSid != nil {
+			t.Errorf("nothing should refer to a guess: %+v %+v", dst.createdConversations, dst.updatedConfig)
+		}
+		wantItem(t, res, "configuration default messaging service", StatusFailed, "messaging service MGa")
+	})
+	t.Run("a dry run counts what is still to be migrated", func(t *testing.T) {
+		res := run(t, nil, &fakeConvDest{}, Options{DryRun: true})
+		wantItem(t, res, "conversation ok", StatusPlanned, "")
+		wantItem(t, res, "conversation missing", StatusPlanned, "")
+		wantItem(t, res, "conversation shared", StatusFailed, "MGc1")
+	})
+}
+
+func TestMigrateConversations_UnresolvedRoleFails(t *testing.T) {
+	dst := &fakeConvDest{createRoleErr: errors.New("x")}
+	res := mustRunConv(t, fullConvSource(), dst, Options{})
+	wantItem(t, res, "role admin", StatusFailed, "x")
+	wantItem(t, res, "user alice", StatusFailed, "role RLold has no match on VoiceML")
+	wantItem(t, res, "participant alice (support)", StatusFailed, "role RLold has no match on VoiceML")
+	if len(dst.createdUsers) != 0 || len(dst.createdParticipants["new:support"]) != 0 {
+		t.Errorf("nothing should be created without its role: %+v %+v", dst.createdUsers, dst.createdParticipants)
+	}
+}
+
+func TestMigrateConversations_DefaultService(t *testing.T) {
+	two := []voiceml.ConversationsV1ChatService{
+		{Sid: strp("IS1"), FriendlyName: strp("Default Conversations Service")},
+		{Sid: strp("IS2"), FriendlyName: strp("Default Conversations Service")},
+	}
+	t.Run("the configured default wins among equals", func(t *testing.T) {
+		dst := &fakeConvDest{existingServices: two, configuration: voiceml.ConversationsV1Configuration{DefaultChatServiceSid: strp("IS2")}}
+		mustRunConv(t, fullConvSource(), dst, Options{})
+		if got := deref(dst.updatedConfig.DefaultChatServiceSid); got != "IS2" {
+			t.Errorf("default service = %q, want IS2", got)
+		}
+	})
+	for name, dst := range map[string]*fakeConvDest{
+		"equals without a default": {existingServices: two},
+		"not created":              {createServiceErr: errors.New("x")},
+		"cannot be set":            {updateConfigErr: errors.New("x")},
+	} {
+		t.Run(name+" stops the run", func(t *testing.T) {
+			if _, err := runConv(fullConvSource(), dst, Options{}); err == nil {
+				t.Fatal("want an error")
+			}
+			if slices.Contains(dst.calls, "CreateRole") {
+				t.Error("roles were created in a service that may be the wrong one")
 			}
 		})
 	}
 }
 
-// --- helper functions ---
+// --- names ---
 
-func TestConvKey(t *testing.T) {
-	if got := convKey(twconv.ConversationsV1Conversation{UniqueName: strp("u"), FriendlyName: strp("f")}); got != "u" {
-		t.Errorf("convKey prefers UniqueName, got %q", got)
+func TestMigrateConversations_SharedNames(t *testing.T) {
+	src := fakeConvSource{
+		services: []twconv.ConversationsV1Service{{Sid: strp("IS1"), FriendlyName: strp("S")}, {Sid: strp("IS2"), FriendlyName: strp("S")}},
+		roles: []twconv.ConversationsV1Role{
+			{Sid: strp("RL1"), FriendlyName: strp("r"), Type: strp("service")}, {Sid: strp("RL2"), FriendlyName: strp("r"), Type: strp("service")},
+			{Sid: strp("RL3"), FriendlyName: strp("r"), Type: strp("conversation")},
+		},
+		conversations: []twconv.ConversationsV1Conversation{
+			{Sid: strp("CH1"), FriendlyName: strp("twice")}, {Sid: strp("CH2"), FriendlyName: strp("twice")},
+			{Sid: strp("CH3"), FriendlyName: strp("twice there")},
+			// A unique name and a friendly name are different names.
+			{Sid: strp("CH4"), FriendlyName: strp("foo")}, {Sid: strp("CH5"), UniqueName: strp("foo"), FriendlyName: strp("foo")},
+		},
 	}
-	if got := convKey(twconv.ConversationsV1Conversation{FriendlyName: strp("f")}); got != "f" {
-		t.Errorf("convKey falls back to FriendlyName, got %q", got)
+	dst := &fakeConvDest{existingConversations: []voiceml.ConversationsV1Conversation{
+		{Sid: strp("CHa"), FriendlyName: strp("twice there")}, {Sid: strp("CHb"), FriendlyName: strp("twice there")},
+	}}
+	res := mustRunConv(t, src, dst, Options{})
+
+	if len(dst.createdServices) != 0 || len(dst.createdRoles) != 1 || dst.createdRoles[0].Type != "conversation" {
+		t.Errorf("services and roles that share a name must not be created: %+v %+v", dst.createdServices, dst.createdRoles)
 	}
-	if got := convKey(twconv.ConversationsV1Conversation{}); got != "" {
-		t.Errorf("convKey empty = %q", got)
+	want := []voiceml.CreateConversationRequest{{FriendlyName: strp("foo")}, {UniqueName: strp("foo"), FriendlyName: strp("foo")}}
+	if !reflect.DeepEqual(dst.createdConversations, want) {
+		t.Errorf("created %+v, want %+v", dst.createdConversations, want)
+	}
+	if n := res.Count(StatusFailed); n != 7 { // two services, two roles, three conversations
+		t.Errorf("expected 7 failures, got %d: %+v", n, res.Items)
+	}
+	wantItem(t, res, "conversation twice there", StatusFailed, "give each a unique_name")
+}
+
+func TestMigrateConversations_NoKey(t *testing.T) {
+	src := fakeConvSource{
+		services:      []twconv.ConversationsV1Service{{Sid: strp("IS1")}},
+		roles:         []twconv.ConversationsV1Role{{Sid: strp("RL1")}},
+		users:         []twconv.ConversationsV1User{{Sid: strp("US1")}},
+		conversations: []twconv.ConversationsV1Conversation{{Sid: strp("CH1")}, {Sid: strp("CH2"), UniqueName: strp("x")}},
+		participants:  map[string][]twconv.ConversationsV1ConversationParticipant{"CH2": {{}}},
+		webhooks:      map[string][]twconv.ConversationsV1ConversationScopedWebhook{"CH2": {{}}},
+		configAddrs:   []twconv.ConversationsV1ConfigurationAddress{{Sid: strp("IG1")}},
+	}
+	// An item without a name on VoiceML matches none of them.
+	dst := &fakeConvDest{existingConversations: []voiceml.ConversationsV1Conversation{{Sid: strp("CHunnamed")}}}
+	res := mustRunConv(t, src, dst, Options{})
+	for _, id := range []string{"service", "role", "user", "conversation CH1", "participant (x)", "webhook (x)", "config-address"} {
+		wantItem(t, res, id, StatusFailed, "source")
 	}
 }
 
-func TestParticipantKey(t *testing.T) {
-	if got := participantKey(twconv.ConversationsV1ConversationParticipant{Identity: strp("alice")}); got != "alice" {
-		t.Errorf("participantKey identity = %q", got)
+// --- state ---
+
+func TestMigrateConversations_State(t *testing.T) {
+	src := fakeConvSource{
+		conversations: []twconv.ConversationsV1Conversation{
+			{Sid: strp("CH1"), UniqueName: strp("open"), State: strp("active")},
+			{Sid: strp("CH2"), UniqueName: strp("old"), State: strp("closed")},
+			{Sid: strp("CH3"), UniqueName: strp("there"), State: strp("closed")},
+		},
+		participants: map[string][]twconv.ConversationsV1ConversationParticipant{
+			"CH1": {smsParticipant("+1555", "+1556")}, "CH2": {smsParticipant("+1555", "+1556")},
+		},
 	}
-	binding := interface{}(map[string]interface{}{"address": "+1555"})
-	if got := participantKey(twconv.ConversationsV1ConversationParticipant{MessagingBinding: &binding}); got != "+1555" {
-		t.Errorf("participantKey binding = %q", got)
+	there := []voiceml.ConversationsV1Conversation{{Sid: strp("CHthere"), UniqueName: strp("there"), State: "active"}}
+
+	dst := &fakeConvDest{existingConversations: there}
+	mustRunConv(t, src, dst, Options{})
+	if want := map[string]voiceml.UpdateConversationRequest{"new:old": {State: strp("closed")}}; !reflect.DeepEqual(dst.updatedConversations, want) {
+		t.Errorf("states set = %+v, want %+v", dst.updatedConversations, want)
 	}
-	if got := participantKey(twconv.ConversationsV1ConversationParticipant{}); got != "" {
-		t.Errorf("participantKey empty = %q", got)
+	// The closed one is closed before the open one claims the same addresses.
+	want := []string{"UpdateConfiguration", "UpdateConfigurationWebhook",
+		"CreateConversation", "CreateParticipant", "UpdateConversation", "CreateConversation", "CreateParticipant"}
+	if !slices.Equal(dst.calls, want) {
+		t.Errorf("writes = %v, want %v", dst.calls, want)
 	}
-	badBinding := interface{}("not-a-map")
-	if got := participantKey(twconv.ConversationsV1ConversationParticipant{MessagingBinding: &badBinding}); got != "" {
-		t.Errorf("participantKey malformed binding = %q, want empty", got)
+
+	res := mustRunConv(t, src, &fakeConvDest{existingConversations: there, updateConvErr: errors.New("boom")}, Options{})
+	wantItem(t, res, "state of conversation old", StatusFailed, "set it to closed by hand: boom")
+}
+
+// --- webhooks and addresses ---
+
+func TestMigrateConversations_Webhooks(t *testing.T) {
+	src := fakeConvSource{
+		conversations: []twconv.ConversationsV1Conversation{{Sid: strp("CH1"), UniqueName: strp("x")}},
+		webhooks: map[string][]twconv.ConversationsV1ConversationScopedWebhook{"CH1": {
+			{Target: strp("webhook"), Configuration: jsonObject(map[string]any{"url": "https://a.example"})},
+			{Target: strp("webhook"), Configuration: jsonObject(map[string]any{"url": "https://b.example", "filters": []any{"onMessageAdded", 7}})},
+			{Target: strp("trigger"), Configuration: jsonObject(map[string]any{"url": "https://a.example", "triggers": []any{"help"}, "replay_after": 3})},
+			{Target: strp("studio"), Configuration: jsonObject(map[string]any{"flow_sid": "FW1"})},
+		}},
 	}
-	emptyMapBinding := interface{}(map[string]interface{}{})
-	if got := participantKey(twconv.ConversationsV1ConversationParticipant{MessagingBinding: &emptyMapBinding}); got != "" {
-		t.Errorf("participantKey binding without address = %q, want empty", got)
+	dst := &fakeConvDest{
+		existingConversations: []voiceml.ConversationsV1Conversation{{Sid: strp("CHthere"), UniqueName: strp("x")}},
+		existingWebhooks: map[string][]voiceml.ConversationsV1ConversationScopedWebhook{"CHthere": {
+			{Target: strp("webhook"), Configuration: map[string]any{"url": "https://a.example"}},
+		}},
+	}
+	mustRunConv(t, src, dst, Options{})
+	want := []voiceml.CreateScopedWebhookRequest{
+		{Target: "webhook", ConfigurationURL: strp("https://b.example"), ConfigurationFilters: []string{"onMessageAdded"}},
+		{Target: "trigger", ConfigurationURL: strp("https://a.example"), ConfigurationTriggers: []string{"help"}},
+		{Target: "studio", ConfigurationFlowSid: strp("FW1")},
+	}
+	if got := dst.createdWebhooks["CHthere"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("created %+v, want %+v", got, want)
 	}
 }
 
-func TestWebhookConfigFields(t *testing.T) {
-	url, method, flow := webhookConfigFields(nil)
-	if url != nil || method != nil || flow != nil {
-		t.Errorf("nil config should return all-nil, got %v %v %v", url, method, flow)
+func TestConfigAddressParams(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		auto map[string]any
+		want voiceml.CreateConfigAddressRequest
+		lost string
+	}{
+		{name: "none"},
+		{name: "disabled, whatever else it says", auto: map[string]any{"enabled": false, "studio_flow_sid": "FW1"}},
+		{name: "webhook", auto: map[string]any{"enabled": true, "type": "webhook", "webhook_url": "https://a.example", "webhook_method": "post"},
+			want: voiceml.CreateConfigAddressRequest{AutoCreationEnabled: voiceml.Bool(true), AutoCreationType: strp("webhook"), AutoCreationWebhookURL: strp("https://a.example")}},
+		{name: "default service", auto: map[string]any{"enabled": true, "conversation_service_sid": "ISdefault"},
+			want: voiceml.CreateConfigAddressRequest{AutoCreationEnabled: voiceml.Bool(true)}},
+		{name: "another service", auto: map[string]any{"enabled": true, "conversation_service_sid": "ISother"}, lost: "(conversation_service_sid)"},
+		{name: "method, flow and filters", auto: map[string]any{"enabled": true, "webhook_method": "GET", "studio_flow_sid": "FW1", "webhook_filters": []any{"onMessageAdded"}},
+			lost: "(webhook_method, studio_flow_sid, webhook_filters)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := twconv.ConversationsV1ConfigurationAddress{Type: strp("sms"), Address: strp("+1555")}
+			if tc.auto != nil {
+				a.AutoCreation = jsonObject(tc.auto)
+			}
+			got, err := configAddressParams(a, "ISdefault")
+			if tc.lost != "" {
+				if !errors.Is(err, errAutoCreation) || !strings.Contains(err.Error(), tc.lost) {
+					t.Errorf("err = %v, want one naming %s", err, tc.lost)
+				}
+				return
+			}
+			tc.want.Type, tc.want.Address = "sms", "+1555"
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("params = %+v, %v, want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMigrateConversations_UnsupportedAutoCreationFails(t *testing.T) {
+	src := fakeConvSource{configAddrs: []twconv.ConversationsV1ConfigurationAddress{{
+		Type: strp("sms"), Address: strp("+1555"), AutoCreation: jsonObject(map[string]any{"enabled": true, "studio_flow_sid": "FW1"}),
+	}}}
+	dst := &fakeConvDest{}
+	res := mustRunConv(t, src, dst, Options{})
+	wantItem(t, res, "config-address +1555 (sms)", StatusFailed, "create this address by hand")
+	if len(dst.createdConfigAddrs) != 0 {
+		t.Errorf("created %+v", dst.createdConfigAddrs)
+	}
+}
+
+// --- errors ---
+
+func TestMigrateConversations_CreateErrors(t *testing.T) {
+	boom := errors.New("boom")
+	dst := &fakeConvDest{
+		createUserErr: boom, createParticipantErr: boom, createMessageErr: boom, createWebhookErr: boom,
+		createConfigAddrErr: boom, updateConfigWebhookErr: boom,
+	}
+	res := mustRunConv(t, fullConvSource(), dst, Options{})
+	for _, id := range []string{
+		"configuration-webhook", "user alice", "participant alice (support)", "message 0 (support)",
+		"webhook webhook https://example.com/hook (support)", "config-address +15559876543 (sms)",
+	} {
+		wantItem(t, res, id, StatusFailed, "boom")
 	}
 
-	bad := interface{}("not-a-map")
-	url, method, flow = webhookConfigFields(&bad)
-	if url != nil || method != nil || flow != nil {
-		t.Errorf("malformed config should return all-nil, got %v %v %v", url, method, flow)
+	dst = &fakeConvDest{createConvErr: boom}
+	res = mustRunConv(t, fullConvSource(), dst, Options{})
+	wantItem(t, res, "conversation support", StatusFailed, "boom")
+	if len(dst.createdParticipants) != 0 {
+		t.Errorf("a conversation that was not created cannot hold anything: %+v", dst.createdParticipants)
 	}
+}
 
-	studio := interface{}(map[string]interface{}{"flow_sid": "FWxxx"})
-	url, method, flow = webhookConfigFields(&studio)
-	if url != nil || method != nil || flow == nil || *flow != "FWxxx" {
-		t.Errorf("studio config extraction wrong: url=%v method=%v flow=%v", url, method, flow)
+func TestMigrateConversations_ReadErrors(t *testing.T) {
+	x := errors.New("x")
+	for name, breakIt := range map[string]func(*fakeConvSource, *fakeConvDest){
+		"twilio services":              func(s *fakeConvSource, _ *fakeConvDest) { s.serviceErr = x },
+		"voiceml services":             func(_ *fakeConvSource, d *fakeConvDest) { d.listServiceErr = x },
+		"twilio configuration":         func(s *fakeConvSource, _ *fakeConvDest) { s.configErr = x },
+		"twilio configuration webhook": func(s *fakeConvSource, _ *fakeConvDest) { s.configWebhookErr = x },
+		"voiceml configuration": func(_ *fakeConvSource, d *fakeConvDest) {
+			d.fetchConfigErr = x
+			d.existingServices = []voiceml.ConversationsV1ChatService{{Sid: strp("IS1"), FriendlyName: strp("S")}, {Sid: strp("IS2"), FriendlyName: strp("S")}}
+		},
+		"twilio roles":             func(s *fakeConvSource, _ *fakeConvDest) { s.roleErr = x },
+		"voiceml roles":            func(_ *fakeConvSource, d *fakeConvDest) { d.listRoleErr = x },
+		"twilio users":             func(s *fakeConvSource, _ *fakeConvDest) { s.userErr = x },
+		"voiceml users":            func(_ *fakeConvSource, d *fakeConvDest) { d.listUserErr = x },
+		"twilio conversations":     func(s *fakeConvSource, _ *fakeConvDest) { s.conversationErr = x },
+		"voiceml conversations":    func(_ *fakeConvSource, d *fakeConvDest) { d.listConvErr = x },
+		"twilio participants":      func(s *fakeConvSource, _ *fakeConvDest) { s.participantErr = x },
+		"voiceml participants":     func(_ *fakeConvSource, d *fakeConvDest) { d.listParticipantErr = x },
+		"twilio messages":          func(s *fakeConvSource, _ *fakeConvDest) { s.messageErr = x },
+		"voiceml messages":         func(_ *fakeConvSource, d *fakeConvDest) { d.listMessageErr = x },
+		"twilio webhooks":          func(s *fakeConvSource, _ *fakeConvDest) { s.webhookErr = x },
+		"voiceml webhooks":         func(_ *fakeConvSource, d *fakeConvDest) { d.listWebhookErr = x },
+		"twilio config addresses":  func(s *fakeConvSource, _ *fakeConvDest) { s.configAddrErr = x },
+		"voiceml config addresses": func(_ *fakeConvSource, d *fakeConvDest) { d.listConfigAddrErr = x },
+	} {
+		t.Run(name, func(t *testing.T) {
+			src, dst := fullConvSource(), &fakeConvDest{}
+			breakIt(&src, dst)
+			if _, err := runConv(src, dst, Options{}); !errors.Is(err, x) {
+				t.Errorf("err = %v, want x", err)
+			}
+		})
+	}
+}
+
+func TestMigrateConversations_MessagingServiceReadErrors(t *testing.T) {
+	x := errors.New("x")
+	two := []voiceml.MessagingService{{Sid: strp("MG1"), FriendlyName: strp("A")}, {Sid: strp("MG2"), FriendlyName: strp("A")}}
+	for name, c := range map[string]convClients{
+		"twilio":        {msgSrc: fakeMsgSource{err: x}, msgDst: &fakeMsgDest{}, dst: &fakeConvDest{}},
+		"voiceml":       {msgSrc: fakeMsgSource{}, msgDst: &fakeMsgDest{listErr: x}, dst: &fakeConvDest{}},
+		"configuration": {msgSrc: fakeMsgSource{}, msgDst: &fakeMsgDest{existing: two}, dst: &fakeConvDest{fetchConfigErr: x}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c.src, c.pager = fakeConvSource{}, jsonPager{}
+			if _, err := migrateConversations(context.Background(), c, Options{}); !errors.Is(err, x) {
+				t.Errorf("err = %v, want x", err)
+			}
+		})
+	}
+}
+
+// failSecondParticipantRead fails the read that guards the replay of messages.
+type failSecondParticipantRead struct {
+	*fakeConvDest
+	reads int
+}
+
+func (f *failSecondParticipantRead) ListParticipants(ctx context.Context, sid string, p voiceml.V1PageParams) (*voiceml.ConversationsV1ConversationParticipantList, error) {
+	if f.reads++; f.reads > 1 {
+		return nil, errors.New("x")
+	}
+	return f.fakeConvDest.ListParticipants(ctx, sid, p)
+}
+
+func TestMigrateConversations_NoReplayWhenParticipantsCannotBeRead(t *testing.T) {
+	dst := &failSecondParticipantRead{fakeConvDest: &fakeConvDest{}}
+	_, err := migrateConversations(context.Background(), convClients{
+		src: fullConvSource(), dst: dst, msgSrc: fakeMsgSource{}, msgDst: &fakeMsgDest{}, pager: jsonPager{},
+	}, Options{})
+	if err == nil {
+		t.Fatal("want an error")
+	}
+	if len(dst.createdMessages) != 0 {
+		t.Errorf("messages were created without knowing who would get them: %+v", dst.createdMessages)
 	}
 }
 
