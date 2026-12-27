@@ -3,6 +3,8 @@ package migrate
 import (
 	"context"
 	"errors"
+	"net/http"
+	"strings"
 	"testing"
 
 	twmsg "github.com/twilio/twilio-go/rest/messaging/v1"
@@ -10,26 +12,41 @@ import (
 )
 
 type fakeMsgSource struct {
-	services []twmsg.MessagingV1Service
-	err      error
+	services     []twmsg.MessagingV1Service
+	err          error
+	phoneNumbers map[string][]twmsg.MessagingV1PhoneNumber
+	poolErr      error
 }
 
 func (f fakeMsgSource) ListService(*twmsg.ListServiceParams) ([]twmsg.MessagingV1Service, error) {
 	return f.services, f.err
 }
 
+func (f fakeMsgSource) ListPhoneNumber(serviceSid string, _ *twmsg.ListPhoneNumberParams) ([]twmsg.MessagingV1PhoneNumber, error) {
+	if f.poolErr != nil {
+		return nil, f.poolErr
+	}
+	return f.phoneNumbers[serviceSid], nil
+}
+
 type fakeMsgDest struct {
-	existing  []voiceml.MessagingService
-	listErr   error
-	createErr error
-	created   []voiceml.CreateMessagingServiceParams
+	existing      []voiceml.MessagingService
+	serviceMeta   voiceml.VoiceV1Meta
+	listErr       error
+	createErr     error
+	created       []voiceml.CreateMessagingServiceParams
+	existingPool  map[string][]voiceml.MessagingServicePhoneNumber
+	poolMeta      voiceml.VoiceV1Meta
+	poolListErr   error
+	poolCreateErr error
+	createdPool   map[string][]voiceml.CreateMessagingServicePhoneNumberParams
 }
 
 func (f *fakeMsgDest) List(context.Context, voiceml.V1PageParams) (*voiceml.MessagingServiceList, error) {
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
-	return &voiceml.MessagingServiceList{Services: f.existing}, nil
+	return &voiceml.MessagingServiceList{Services: f.existing, Meta: f.serviceMeta}, nil
 }
 
 func (f *fakeMsgDest) Create(_ context.Context, p voiceml.CreateMessagingServiceParams) (*voiceml.MessagingService, error) {
@@ -37,7 +54,72 @@ func (f *fakeMsgDest) Create(_ context.Context, p voiceml.CreateMessagingService
 		return nil, f.createErr
 	}
 	f.created = append(f.created, p)
-	return &voiceml.MessagingService{FriendlyName: strp(p.FriendlyName)}, nil
+	return &voiceml.MessagingService{Sid: strp("MGnew"), FriendlyName: strp(p.FriendlyName)}, nil
+}
+
+func (f *fakeMsgDest) ListPhoneNumbers(_ context.Context, serviceSid string, _ voiceml.ListMessagingServicePhoneNumbersParams) (*voiceml.MessagingServicePhoneNumberList, error) {
+	if f.poolListErr != nil {
+		return nil, f.poolListErr
+	}
+	return &voiceml.MessagingServicePhoneNumberList{PhoneNumbers: f.existingPool[serviceSid], Meta: f.poolMeta}, nil
+}
+
+func (f *fakeMsgDest) CreatePhoneNumber(_ context.Context, serviceSid string, p voiceml.CreateMessagingServicePhoneNumberParams) (*voiceml.MessagingServicePhoneNumber, error) {
+	if f.poolCreateErr != nil {
+		return nil, f.poolCreateErr
+	}
+	if f.createdPool == nil {
+		f.createdPool = map[string][]voiceml.CreateMessagingServicePhoneNumberParams{}
+	}
+	f.createdPool[serviceSid] = append(f.createdPool[serviceSid], p)
+	return &voiceml.MessagingServicePhoneNumber{Sid: p.PhoneNumberSid}, nil
+}
+
+type fakeMsgNumbers struct {
+	nums  []voiceml.IncomingPhoneNumber
+	err   error
+	calls int
+}
+
+func (f *fakeMsgNumbers) All(context.Context) ([]voiceml.IncomingPhoneNumber, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return f.nums, nil
+}
+
+type fakeMsgPager struct {
+	serviceNext map[string]*voiceml.MessagingServiceList
+	poolNext    map[string]*voiceml.MessagingServicePhoneNumberList
+	err         error
+}
+
+func (p *fakeMsgPager) NextPage(_ context.Context, current voiceml.PageLinks, next any) (bool, error) {
+	meta, ok := current.(voiceml.VoiceV1Meta)
+	if !ok || meta.NextPageURL == nil || *meta.NextPageURL == "" {
+		return false, nil
+	}
+	if p.err != nil {
+		return false, p.err
+	}
+	switch out := next.(type) {
+	case *voiceml.MessagingServiceList:
+		page := p.serviceNext[*meta.NextPageURL]
+		if page == nil {
+			return false, nil
+		}
+		*out = *page
+		return true, nil
+	case *voiceml.MessagingServicePhoneNumberList:
+		page := p.poolNext[*meta.NextPageURL]
+		if page == nil {
+			return false, nil
+		}
+		*out = *page
+		return true, nil
+	}
+	return false, nil
 }
 
 func TestMigrateMessaging(t *testing.T) {
@@ -48,7 +130,7 @@ func TestMigrateMessaging(t *testing.T) {
 	}}
 	dst := &fakeMsgDest{existing: []voiceml.MessagingService{{FriendlyName: strp("Existing")}}}
 
-	res, err := migrateMessaging(context.Background(), src, dst, Options{})
+	res, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{})
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -62,18 +144,18 @@ func TestMigrateMessaging(t *testing.T) {
 
 func TestMigrateMessagingDryRunAndErrors(t *testing.T) {
 	src := fakeMsgSource{services: []twmsg.MessagingV1Service{{FriendlyName: strp("M")}}}
-	res, err := migrateMessaging(context.Background(), src, &fakeMsgDest{}, Options{DryRun: true})
+	res, err := migrateMessaging(context.Background(), src, &fakeMsgDest{}, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{DryRun: true})
 	if err != nil || res.Count(StatusPlanned) != 1 {
 		t.Fatalf("dry run: err=%v res=%+v", err, res)
 	}
-	res, _ = migrateMessaging(context.Background(), src, &fakeMsgDest{createErr: errors.New("x")}, Options{})
+	res, _ = migrateMessaging(context.Background(), src, &fakeMsgDest{createErr: errors.New("x")}, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{})
 	if res.Count(StatusFailed) != 1 {
 		t.Errorf("create error: %+v", res)
 	}
-	if _, err := migrateMessaging(context.Background(), fakeMsgSource{err: errors.New("d")}, &fakeMsgDest{}, Options{}); err == nil {
+	if _, err := migrateMessaging(context.Background(), fakeMsgSource{err: errors.New("d")}, &fakeMsgDest{}, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{}); err == nil {
 		t.Error("want source error")
 	}
-	if _, err := migrateMessaging(context.Background(), src, &fakeMsgDest{listErr: errors.New("d")}, Options{}); err == nil {
+	if _, err := migrateMessaging(context.Background(), src, &fakeMsgDest{listErr: errors.New("d")}, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{}); err == nil {
 		t.Error("want dest list error")
 	}
 }
@@ -82,4 +164,382 @@ func TestMessagingName(t *testing.T) {
 	if (Messaging{}).Name() != "messaging" {
 		t.Errorf("name=%q", (Messaging{}).Name())
 	}
+}
+
+func TestMigrateMessaging_CopiesAllSettings(t *testing.T) {
+	src := fakeMsgSource{services: []twmsg.MessagingV1Service{
+		{
+			FriendlyName:              strp("Full"),
+			InboundRequestUrl:         strp("https://a.example/in"),
+			InboundMethod:             strp("POST"),
+			FallbackUrl:               strp("https://a.example/fb"),
+			FallbackMethod:            strp("GET"),
+			StatusCallback:            strp("https://a.example/status"),
+			StickySender:              boolp(true),
+			MmsConverter:              boolp(true),
+			SmartEncoding:             boolp(true),
+			ScanMessageContent:        strp("enabled"),
+			FallbackToLongCode:        boolp(true),
+			AreaCodeGeomatch:          boolp(true),
+			SynchronousValidation:     boolp(true),
+			ValidityPeriod:            3600,
+			Usecase:                   strp("marketing"),
+			UseInboundWebhookOnNumber: boolp(true),
+		},
+		{FriendlyName: strp("Zero"), ValidityPeriod: 0},
+	}}
+	dst := &fakeMsgDest{}
+
+	if _, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if len(dst.created) != 2 {
+		t.Fatalf("created=%+v", dst.created)
+	}
+	got := dst.created[0]
+	if deref(got.InboundRequestURL) != "https://a.example/in" || deref(got.InboundMethod) != "POST" ||
+		deref(got.FallbackURL) != "https://a.example/fb" || deref(got.FallbackMethod) != "GET" ||
+		deref(got.StatusCallback) != "https://a.example/status" ||
+		deref(got.ScanMessageContent) != "enabled" || deref(got.Usecase) != "marketing" {
+		t.Errorf("string settings not mapped: %+v", got)
+	}
+	if got.ValidityPeriod == nil || *got.ValidityPeriod != 3600 {
+		t.Errorf("ValidityPeriod=%v", got.ValidityPeriod)
+	}
+	for name, v := range map[string]*bool{
+		"StickySender":              got.StickySender,
+		"MmsConverter":              got.MmsConverter,
+		"SmartEncoding":             got.SmartEncoding,
+		"FallbackToLongCode":        got.FallbackToLongCode,
+		"AreaCodeGeomatch":          got.AreaCodeGeomatch,
+		"SynchronousValidation":     got.SynchronousValidation,
+		"UseInboundWebhookOnNumber": got.UseInboundWebhookOnNumber,
+	} {
+		if v == nil || !*v {
+			t.Errorf("%s=%v want true", name, v)
+		}
+	}
+	if got.AdvancedOptOut != nil {
+		t.Errorf("AdvancedOptOut should be unset, got %v", *got.AdvancedOptOut)
+	}
+	if dst.created[1].ValidityPeriod != nil {
+		t.Errorf("zero validity period was sent: %v", *dst.created[1].ValidityPeriod)
+	}
+}
+
+func TestMigrateMessaging_SyncsExistingServicePool(t *testing.T) {
+	src := fakeMsgSource{
+		services: []twmsg.MessagingV1Service{{Sid: strp("MGtw1"), FriendlyName: strp("Existing")}},
+		phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{"MGtw1": {
+			{Sid: strp("PNpoolEntry"), PhoneNumber: strp("+12025550100")},
+		}},
+	}
+	dst := &fakeMsgDest{existing: []voiceml.MessagingService{{Sid: strp("MGvm1"), FriendlyName: strp("Existing")}}}
+	nums := &fakeMsgNumbers{nums: []voiceml.IncomingPhoneNumber{{Sid: strp("PN1"), PhoneNumber: strp("+12025550100")}}}
+
+	res, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, nums, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusSkipped) != 1 || res.Count(StatusCreated) != 1 {
+		t.Errorf("result: %+v", res)
+	}
+	if len(dst.createdPool["MGvm1"]) != 1 || dst.createdPool["MGvm1"][0].PhoneNumberSid != "PN1" {
+		t.Errorf("pool create=%+v", dst.createdPool)
+	}
+	if len(dst.created) != 0 {
+		t.Errorf("existing service was recreated: %+v", dst.created)
+	}
+}
+
+func TestMigrateMessaging_PoolSkipsExisting(t *testing.T) {
+	src := fakeMsgSource{
+		services: []twmsg.MessagingV1Service{{Sid: strp("MGtw1"), FriendlyName: strp("Svc")}},
+		phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{"MGtw1": {
+			{PhoneNumber: strp("+12025550100")},
+		}},
+	}
+	dst := &fakeMsgDest{
+		existing: []voiceml.MessagingService{{Sid: strp("MGvm1"), FriendlyName: strp("Svc")}},
+		existingPool: map[string][]voiceml.MessagingServicePhoneNumber{"MGvm1": {
+			{Sid: "PN1", PhoneNumber: "+12025550100"},
+		}},
+	}
+	nums := &fakeMsgNumbers{nums: []voiceml.IncomingPhoneNumber{{Sid: strp("PN1"), PhoneNumber: strp("+12025550100")}}}
+
+	res, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, nums, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusSkipped) != 2 || len(dst.createdPool) != 0 {
+		t.Errorf("result=%+v createdPool=%+v", res, dst.createdPool)
+	}
+}
+
+func TestMigrateMessaging_PoolErrors(t *testing.T) {
+	cases := []struct {
+		name       string
+		err        error
+		wantStatus ItemStatus
+		wantDetail string
+	}{
+		{"same pool 21710", &voiceml.APIError{StatusCode: http.StatusConflict, Code: 21710, Message: "same"}, StatusSkipped, "21710"},
+		{"other service 21712", &voiceml.APIError{StatusCode: http.StatusConflict, Code: 21712, Message: "other"}, StatusFailed, "another Messaging Service"},
+		{"other error", errors.New("boom"), StatusFailed, "boom"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fakeMsgSource{
+				services: []twmsg.MessagingV1Service{{Sid: strp("MGtw1"), FriendlyName: strp("Svc")}},
+				phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{"MGtw1": {
+					{PhoneNumber: strp("+12025550100")},
+				}},
+			}
+			dst := &fakeMsgDest{
+				existing:      []voiceml.MessagingService{{Sid: strp("MGvm1"), FriendlyName: strp("Svc")}},
+				poolCreateErr: tc.err,
+			}
+			nums := &fakeMsgNumbers{nums: []voiceml.IncomingPhoneNumber{{Sid: strp("PN1"), PhoneNumber: strp("+12025550100")}}}
+
+			res, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, nums, Options{})
+			if err != nil {
+				t.Fatalf("migrate: %v", err)
+			}
+			poolItems := res.Items[1:]
+			if len(poolItems) != 1 || poolItems[0].Status != tc.wantStatus || !strings.Contains(poolItems[0].Detail, tc.wantDetail) {
+				t.Errorf("pool items=%+v", poolItems)
+			}
+		})
+	}
+}
+
+func TestMigrateMessaging_PoolNumberMissingOnVoiceML(t *testing.T) {
+	src := fakeMsgSource{
+		services: []twmsg.MessagingV1Service{{Sid: strp("MGtw1"), FriendlyName: strp("Svc")}},
+		phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{"MGtw1": {
+			{PhoneNumber: strp("+19999999999")},
+		}},
+	}
+	dst := &fakeMsgDest{existing: []voiceml.MessagingService{{Sid: strp("MGvm1"), FriendlyName: strp("Svc")}}}
+
+	res, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{})
+	if err != nil {
+		t.Fatalf("migrate should not fail hard: %v", err)
+	}
+	if res.Count(StatusFailed) != 1 || len(dst.createdPool) != 0 {
+		t.Errorf("result=%+v createdPool=%+v", res, dst.createdPool)
+	}
+	if !strings.Contains(res.Items[1].Detail, "not present on VoiceML") {
+		t.Errorf("detail=%q", res.Items[1].Detail)
+	}
+}
+
+func TestMigrateMessaging_PoolDryRun(t *testing.T) {
+	src := fakeMsgSource{
+		services: []twmsg.MessagingV1Service{{Sid: strp("MGtw1"), FriendlyName: strp("Svc")}},
+		phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{"MGtw1": {
+			{PhoneNumber: strp("+12025550100")},
+		}},
+	}
+	dst := &fakeMsgDest{existing: []voiceml.MessagingService{{Sid: strp("MGvm1"), FriendlyName: strp("Svc")}}}
+	nums := &fakeMsgNumbers{nums: []voiceml.IncomingPhoneNumber{{Sid: strp("PN1"), PhoneNumber: strp("+12025550100")}}}
+
+	res, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, nums, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusPlanned) != 1 || len(dst.createdPool) != 0 {
+		t.Errorf("result=%+v createdPool=%+v", res, dst.createdPool)
+	}
+}
+
+func TestMigrateMessaging_PoolLoadsNumbersOnce(t *testing.T) {
+	src := fakeMsgSource{
+		services: []twmsg.MessagingV1Service{
+			{Sid: strp("MGtw1"), FriendlyName: strp("S1")},
+			{Sid: strp("MGtw2"), FriendlyName: strp("S2")},
+		},
+		phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{
+			"MGtw1": {{PhoneNumber: strp("+12025550100")}},
+			"MGtw2": {{PhoneNumber: strp("+12025550101")}},
+		},
+	}
+	dst := &fakeMsgDest{existing: []voiceml.MessagingService{
+		{Sid: strp("MGvm1"), FriendlyName: strp("S1")},
+		{Sid: strp("MGvm2"), FriendlyName: strp("S2")},
+	}}
+	nums := &fakeMsgNumbers{nums: []voiceml.IncomingPhoneNumber{
+		{Sid: strp("PN1"), PhoneNumber: strp("+12025550100")},
+		{Sid: strp("PN2"), PhoneNumber: strp("+12025550101")},
+	}}
+
+	res, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, nums, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if nums.calls != 1 {
+		t.Errorf("numbers listed %d times want 1", nums.calls)
+	}
+	if res.Count(StatusCreated) != 2 {
+		t.Errorf("result=%+v", res)
+	}
+}
+
+func TestMigrateMessaging_PoolEmptyEntry(t *testing.T) {
+	src := fakeMsgSource{
+		services: []twmsg.MessagingV1Service{{Sid: strp("MGtw1"), FriendlyName: strp("Svc")}},
+		phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{"MGtw1": {
+			{PhoneNumber: nil},
+		}},
+	}
+	dst := &fakeMsgDest{existing: []voiceml.MessagingService{{Sid: strp("MGvm1"), FriendlyName: strp("Svc")}}}
+	res, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusFailed) != 1 {
+		t.Errorf("result=%+v", res)
+	}
+}
+
+func TestMigrateMessaging_PoolAndNumberListErrors(t *testing.T) {
+	baseSrc := func() fakeMsgSource {
+		return fakeMsgSource{
+			services: []twmsg.MessagingV1Service{{Sid: strp("MGtw1"), FriendlyName: strp("Svc")}},
+			phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{"MGtw1": {
+				{PhoneNumber: strp("+12025550100")},
+			}},
+		}
+	}
+	dst := &fakeMsgDest{existing: []voiceml.MessagingService{{Sid: strp("MGvm1"), FriendlyName: strp("Svc")}}}
+
+	t.Run("source pool list", func(t *testing.T) {
+		src := baseSrc()
+		src.poolErr = errors.New("pool down")
+		if _, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{}); err == nil {
+			t.Error("expected source pool error")
+		}
+	})
+	t.Run("VoiceML numbers list", func(t *testing.T) {
+		if _, err := migrateMessaging(context.Background(), baseSrc(), dst, &fakeMsgPager{}, &fakeMsgNumbers{err: errors.New("nums down")}, Options{}); err == nil {
+			t.Error("expected numbers error")
+		}
+	})
+	t.Run("VoiceML pool list", func(t *testing.T) {
+		d := &fakeMsgDest{existing: dst.existing, poolListErr: errors.New("pool down")}
+		if _, err := migrateMessaging(context.Background(), baseSrc(), d, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{}); err == nil {
+			t.Error("expected pool list error")
+		}
+	})
+}
+
+func TestMigrateMessaging_SkipsItemsOnPageTwo(t *testing.T) {
+	src := fakeMsgSource{
+		services: []twmsg.MessagingV1Service{
+			{FriendlyName: strp("One")},
+			{FriendlyName: strp("Two")},
+			{FriendlyName: strp("Three")},
+		},
+	}
+	dst := &fakeMsgDest{
+		existing:    []voiceml.MessagingService{{Sid: strp("MG1"), FriendlyName: strp("One")}},
+		serviceMeta: voiceml.VoiceV1Meta{NextPageURL: strp("https://voiceml.test/v1/Services?PageToken=p2")},
+	}
+	pager := &fakeMsgPager{serviceNext: map[string]*voiceml.MessagingServiceList{
+		"https://voiceml.test/v1/Services?PageToken=p2": {
+			Services: []voiceml.MessagingService{{Sid: strp("MG2"), FriendlyName: strp("Two")}},
+		},
+	}}
+	res, err := migrateMessaging(context.Background(), src, dst, pager, &fakeMsgNumbers{}, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusSkipped) != 2 || res.Count(StatusCreated) != 1 {
+		t.Errorf("result=%+v", res)
+	}
+}
+
+func TestMigrateMessaging_SkipsPoolItemOnPageTwo(t *testing.T) {
+	src := fakeMsgSource{
+		services: []twmsg.MessagingV1Service{{Sid: strp("MGtw1"), FriendlyName: strp("Svc")}},
+		phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{"MGtw1": {
+			{PhoneNumber: strp("+12025550100")},
+			{PhoneNumber: strp("+12025550101")},
+			{PhoneNumber: strp("+12025550102")},
+		}},
+	}
+	dst := &fakeMsgDest{
+		existing: []voiceml.MessagingService{{Sid: strp("MGvm1"), FriendlyName: strp("Svc")}},
+		existingPool: map[string][]voiceml.MessagingServicePhoneNumber{
+			"MGvm1": {{Sid: "PN1"}},
+		},
+		poolMeta: voiceml.VoiceV1Meta{NextPageURL: strp("https://voiceml.test/v1/Services/MGvm1/PhoneNumbers?PageToken=p2")},
+	}
+	pager := &fakeMsgPager{poolNext: map[string]*voiceml.MessagingServicePhoneNumberList{
+		"https://voiceml.test/v1/Services/MGvm1/PhoneNumbers?PageToken=p2": {
+			PhoneNumbers: []voiceml.MessagingServicePhoneNumber{{Sid: "PN2"}},
+		},
+	}}
+	nums := &fakeMsgNumbers{nums: []voiceml.IncomingPhoneNumber{
+		{Sid: strp("PN1"), PhoneNumber: strp("+12025550100")},
+		{Sid: strp("PN2"), PhoneNumber: strp("+12025550101")},
+		{Sid: strp("PN3"), PhoneNumber: strp("+12025550102")},
+	}}
+	res, err := migrateMessaging(context.Background(), src, dst, pager, nums, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusSkipped) != 3 || res.Count(StatusCreated) != 1 {
+		t.Errorf("result=%+v", res)
+	}
+	if len(dst.createdPool["MGvm1"]) != 1 || dst.createdPool["MGvm1"][0].PhoneNumberSid != "PN3" {
+		t.Errorf("createdPool=%+v", dst.createdPool)
+	}
+}
+
+func TestMigrateMessaging_PagerErrors(t *testing.T) {
+	src := fakeMsgSource{
+		services: []twmsg.MessagingV1Service{{Sid: strp("MGtw1"), FriendlyName: strp("Svc")}},
+		phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{"MGtw1": {
+			{PhoneNumber: strp("+12025550100")},
+		}},
+	}
+	dst := &fakeMsgDest{
+		existing:    []voiceml.MessagingService{{Sid: strp("MGvm1"), FriendlyName: strp("Svc")}},
+		serviceMeta: voiceml.VoiceV1Meta{NextPageURL: strp("next")},
+		poolMeta:    voiceml.VoiceV1Meta{NextPageURL: strp("next")},
+	}
+	if _, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{err: errors.New("page down")}, &fakeMsgNumbers{}, Options{}); err == nil {
+		t.Error("expected service pager error")
+	}
+	dst2 := *dst
+	dst2.serviceMeta = voiceml.VoiceV1Meta{}
+	if _, err := migrateMessaging(context.Background(), src, &dst2, &fakeMsgPager{err: errors.New("page down")}, &fakeMsgNumbers{}, Options{}); err == nil {
+		t.Error("expected pool pager error")
+	}
+}
+
+func TestMessagingNumbersAdapter(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		rt := appRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return appJSONResponse(req, http.StatusOK, `{"incoming_phone_numbers":[{"sid":"PN1","phone_number":"+12025550100"}]}`), nil
+		})
+		svc := newPhoneTestService(t, rt)
+		nums, err := messagingNumbersAdapter{svc}.All(context.Background())
+		if err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(nums) != 1 || deref(nums[0].Sid) != "PN1" {
+			t.Errorf("nums=%+v", nums)
+		}
+	})
+	t.Run("error", func(t *testing.T) {
+		rt := appRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return appJSONResponse(req, http.StatusInternalServerError, `{"code":20004,"message":"boom","status":500}`), nil
+		})
+		svc := newPhoneTestService(t, rt)
+		if _, err := (messagingNumbersAdapter{svc}).All(context.Background()); err == nil {
+			t.Error("expected Iterate error")
+		}
+	})
 }
