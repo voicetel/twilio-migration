@@ -86,8 +86,18 @@ func allIPRecords(ctx context.Context, dst ipRecordDest) ([]voiceml.VoiceV1IpRec
 	})
 }
 
+// ipRange names what an IP entry covers: the address alone for a single host,
+// which is also what an unset prefix length means on both sides, and the address
+// with its prefix length otherwise. Entries that differ in it are different.
+func ipRange(addr string, prefixLength int) string {
+	if addr == "" || prefixLength == 0 || prefixLength == 32 {
+		return addr
+	}
+	return addr + "/" + strconv.Itoa(prefixLength)
+}
+
 // IPRecords migrates Voice v1 IP Records (standalone allowed source IPs).
-// Idempotent by IP address (ip_address) across every destination page.
+// Idempotent by IP address and prefix length across every destination page.
 //
 // Copied: IpAddress, FriendlyName and CidrPrefixLength (when > 0; omitted
 // otherwise so the destination's default full-host /32 prefix applies, matching
@@ -120,18 +130,19 @@ func migrateIPRecords(ctx context.Context, src ipRecordSource, dst ipRecordDest,
 
 	have := make(map[string]bool, len(existing))
 	for _, r := range existing {
-		have[deref(r.IpAddress)] = true
+		have[ipRange(deref(r.IpAddress), r.CidrPrefixLength)] = true
 	}
 
 	for _, r := range records {
 		addr := deref(r.IpAddress)
-		item := ItemResult{ID: addr}
+		id := ipRange(addr, r.CidrPrefixLength)
+		item := ItemResult{ID: id}
 
 		switch {
 		case addr == "":
 			item.Status = StatusFailed
 			item.Detail = "source IP record has no ip_address"
-		case have[addr]:
+		case have[id]:
 			item.Status = StatusSkipped
 			item.Detail = "already present on VoiceML"
 		case opts.DryRun:

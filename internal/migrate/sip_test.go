@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -673,6 +674,30 @@ func TestMigrateIPAddresses_NoCidr(t *testing.T) {
 	}
 	if len(acls.ips) != 1 || acls.ips[0].CidrPrefixLength != nil {
 		t.Errorf("expected no CIDR set, got %+v", acls.ips)
+	}
+}
+
+// A /24 is not covered by the /32 of the same address: callers in the rest of
+// the network would stay blocked.
+func TestMigrateIPAddresses_PrefixLengthTellsEntriesApart(t *testing.T) {
+	src := fakeSIPSource{ips: map[string][]twapi.ApiV2010SipIpAddress{"AL1": {
+		{IpAddress: strp("203.0.113.0"), CidrPrefixLength: 24},
+		{IpAddress: strp("203.0.113.0"), CidrPrefixLength: 32},
+	}}}
+	acls := &fakeSIPACLs{existingIP: []voiceml.SIPIpAddress{{IpAddress: strp("203.0.113.0"), CidrPrefixLength: 32}}}
+	r := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, acls, Options{})
+	if err := r.migrateIPAddresses("AL1", "Office", "ALnew"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	want := []ItemResult{
+		{ID: "ip 203.0.113.0/24 (Office)", Status: StatusCreated},
+		{ID: "ip 203.0.113.0 (Office)", Status: StatusSkipped, Detail: "already present on VoiceML"},
+	}
+	if !slices.Equal(r.res.Items, want) {
+		t.Errorf("items=%+v want %+v", r.res.Items, want)
+	}
+	if len(acls.ips) != 1 || voiceml.IntValue(acls.ips[0].CidrPrefixLength) != 24 {
+		t.Errorf("created=%+v, want the /24", acls.ips)
 	}
 }
 
