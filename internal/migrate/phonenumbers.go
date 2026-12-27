@@ -119,6 +119,10 @@ func migratePhoneNumbers(ctx context.Context, src phoneSource, dst phoneDest, ap
 	return res, nil
 }
 
+// portingNote goes with every planned number. Only the create tells whether a
+// number is on the carrier account, so a dry run cannot say more.
+const portingNote = "has to be on your VoiceTel carrier account by then: VoiceML refuses numbers that are not ported"
+
 // createPhoneNumber creates one number that VoiceML does not have, or plans it.
 func createPhoneNumber(ctx context.Context, dst phoneDest, n twapi.ApiV2010IncomingPhoneNumber, apps map[string]appBinding, opts Options) (ItemStatus, string) {
 	voice, voiceErr := resolveApplication("voice", n.VoiceApplicationSid, apps)
@@ -128,9 +132,9 @@ func createPhoneNumber(ctx context.Context, dst phoneDest, n twapi.ApiV2010Incom
 	if opts.DryRun && (voiceErr == nil || voice.pending) && (smsErr == nil || sms.pending) {
 		// A full run migrates the applications before the numbers.
 		if unresolved != nil {
-			return StatusPlanned, unresolved.Error()
+			return StatusPlanned, unresolved.Error() + "; " + portingNote
 		}
-		return StatusPlanned, ""
+		return StatusPlanned, portingNote
 	}
 	if unresolved != nil {
 		return StatusFailed, unresolved.Error()
