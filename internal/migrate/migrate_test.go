@@ -52,7 +52,11 @@ func TestRunRecordsEnumerationError(t *testing.T) {
 		fakeMigrator{name: "bad", err: errors.New("enumerate failed")},
 	}
 
-	results := Run(context.Background(), nil, ms, Options{})
+	var results []Result
+	err := Run(context.Background(), nil, ms, Options{}, func(r Result) { results = append(results, r) })
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
 	if len(results) != 2 {
 		t.Fatalf("want 2 results, got %d", len(results))
 	}
@@ -60,6 +64,70 @@ func TestRunRecordsEnumerationError(t *testing.T) {
 	bad := results[1]
 	if bad.Resource != "bad" || !bad.HasFailures() {
 		t.Errorf("enumeration error not recorded: %+v", bad)
+	}
+}
+
+// funcMigrator runs fn as its Migrate.
+type funcMigrator struct {
+	name string
+	fn   func(context.Context) (Result, error)
+}
+
+func (f funcMigrator) Name() string { return f.name }
+func (f funcMigrator) Migrate(ctx context.Context, _ *Clients, _ Options) (Result, error) {
+	return f.fn(ctx)
+}
+
+func TestRunReportsEachResultBeforeTheNextStarts(t *testing.T) {
+	var reported []string
+	ms := []Migrator{
+		fakeMigrator{name: "first"},
+		funcMigrator{name: "second", fn: func(context.Context) (Result, error) {
+			if len(reported) != 1 || reported[0] != "first" {
+				t.Errorf("reported before second started = %v, want [first]", reported)
+			}
+			return Result{}, nil
+		}},
+	}
+
+	err := Run(context.Background(), nil, ms, Options{}, func(r Result) { reported = append(reported, r.Resource) })
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(reported) != 2 || reported[1] != "second" {
+		t.Errorf("reported = %v, want [first second]", reported)
+	}
+}
+
+func TestRunStopsWhenCancelled(t *testing.T) {
+	created := ItemResult{ID: "1", Status: StatusCreated, Detail: "only copy"}
+	for _, tc := range []struct {
+		name  string
+		after []Migrator
+	}{
+		{"before the next migrator", []Migrator{funcMigrator{name: "next", fn: func(context.Context) (Result, error) {
+			t.Error("migrator started after cancellation")
+			return Result{}, nil
+		}}}},
+		{"during the last migrator", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ms := append([]Migrator{funcMigrator{name: "current", fn: func(context.Context) (Result, error) {
+				cancel()
+				return Result{Items: []ItemResult{created}}, nil
+			}}}, tc.after...)
+
+			var results []Result
+			err := Run(ctx, nil, ms, Options{}, func(r Result) { results = append(results, r) })
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("Run() = %v, want context.Canceled", err)
+			}
+			if len(results) != 1 || len(results[0].Items) != 1 || results[0].Items[0] != created {
+				t.Errorf("results = %+v, want the current migrator's created item", results)
+			}
+		})
 	}
 }
 
