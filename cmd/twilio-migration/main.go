@@ -63,7 +63,8 @@ func run() error {
 		Only:           splitCSV(*only),
 	}
 
-	cfg, err := config.Load(base, os.Getenv, newTerminalPrompter())
+	prompter := newTerminalPrompter()
+	cfg, err := config.Load(base, os.Getenv, prompter)
 	if err != nil {
 		return err
 	}
@@ -84,7 +85,7 @@ func run() error {
 		fmt.Println("Mode:                 DRY RUN (no writes)")
 	} else {
 		fmt.Println("Mode:                 LIVE (will create resources on VoiceML)")
-		if !*assumeYes && !confirm("Proceed?") {
+		if !*assumeYes && !prompter.confirm("Proceed?") {
 			return fmt.Errorf("aborted")
 		}
 	}
@@ -124,6 +125,13 @@ func migrateAll(ctx context.Context, w io.Writer, c *migrate.Clients, ms []migra
 	return nil
 }
 
+// nothingToDo reports whether a skipped item's detail only says that the item
+// is in place ("already present on VoiceML", "already attached on VoiceML").
+// Anything further in the detail is worth showing.
+func nothingToDo(detail string) bool {
+	return detail == "" || strings.HasPrefix(detail, "already ") && strings.HasSuffix(detail, " on VoiceML")
+}
+
 // report prints one resource's summary and returns its failure count.
 func report(w io.Writer, r migrate.Result) int {
 	failed := r.Count(migrate.StatusFailed)
@@ -141,6 +149,12 @@ func report(w io.Writer, r migrate.Result) int {
 		case it.Status == migrate.StatusCreated && it.Detail != "":
 			// Surfaces generated SIP credential passwords for redistribution.
 			_, _ = fmt.Fprintf(w, "      %s: %s\n", it.ID, it.Detail)
+		case it.Status == migrate.StatusPlanned && it.Detail == "":
+			_, _ = fmt.Fprintf(w, "      planned %s\n", it.ID)
+		case it.Status == migrate.StatusPlanned:
+			_, _ = fmt.Fprintf(w, "      planned %s: %s\n", it.ID, it.Detail)
+		case it.Status == migrate.StatusSkipped && !nothingToDo(it.Detail):
+			_, _ = fmt.Fprintf(w, "      skipped %s: %s\n", it.ID, it.Detail)
 		}
 	}
 	return failed
@@ -191,22 +205,10 @@ func splitCSV(s string) []string {
 	return out
 }
 
-func confirm(prompt string) bool {
-	fmt.Printf("%s [y/N] ", prompt)
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-	if err != nil {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(line)) {
-	case "y", "yes":
-		return true
-	default:
-		return false
-	}
-}
-
 // terminalPrompter reads interactive input from the real terminal. Secrets are
-// read without echo when stdin is a TTY.
+// read without echo when stdin is a TTY. Every prompt must go through the same
+// terminalPrompter: its reader buffers ahead, so with piped input a second
+// reader would find the remaining answers already consumed.
 type terminalPrompter struct {
 	r *bufio.Reader
 }
@@ -237,4 +239,19 @@ func (p *terminalPrompter) Secret(label string) (string, error) {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// confirm asks a yes/no question; anything but y or yes, or no input, is a no.
+func (p *terminalPrompter) confirm(prompt string) bool {
+	fmt.Printf("%s [y/N] ", prompt)
+	line, err := p.r.ReadString('\n')
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true
+	default:
+		return false
+	}
 }
