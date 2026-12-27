@@ -2,9 +2,13 @@ package migrate
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	twconv "github.com/twilio/twilio-go/rest/conversations/v1"
+	twmsg "github.com/twilio/twilio-go/rest/messaging/v1"
 	voiceml "github.com/voicetel/voiceml-go-sdk"
 )
 
@@ -34,6 +38,7 @@ type conversationsDest interface {
 	CreateUser(ctx context.Context, params voiceml.CreateUserRequest) (*voiceml.ConversationsV1User, error)
 	ListConversations(ctx context.Context, params voiceml.V1PageParams) (*voiceml.ConversationsV1ConversationList, error)
 	CreateConversation(ctx context.Context, params voiceml.CreateConversationRequest) (*voiceml.ConversationsV1Conversation, error)
+	UpdateConversation(ctx context.Context, conversationSid string, params voiceml.UpdateConversationRequest) (*voiceml.ConversationsV1Conversation, error)
 	ListParticipants(ctx context.Context, conversationSid string, params voiceml.V1PageParams) (*voiceml.ConversationsV1ConversationParticipantList, error)
 	CreateParticipant(ctx context.Context, conversationSid string, params voiceml.CreateParticipantRequest) (*voiceml.ConversationsV1ConversationParticipant, error)
 	ListMessages(ctx context.Context, conversationSid string, params voiceml.V1PageParams) (*voiceml.ConversationsV1ConversationMessageList, error)
@@ -44,38 +49,43 @@ type conversationsDest interface {
 	CreateConfigAddress(ctx context.Context, params voiceml.CreateConfigAddressRequest) (*voiceml.ConversationsV1ConfigAddress, error)
 	FetchConfiguration(ctx context.Context) (*voiceml.ConversationsV1Configuration, error)
 	UpdateConfiguration(ctx context.Context, params voiceml.UpdateConfigurationRequest) (*voiceml.ConversationsV1Configuration, error)
-	FetchConfigurationWebhook(ctx context.Context) (*voiceml.ConversationsV1ConfigurationWebhook, error)
 	UpdateConfigurationWebhook(ctx context.Context, params voiceml.UpdateConfigurationWebhookRequest) (*voiceml.ConversationsV1ConfigurationWebhook, error)
 }
 
-// Conversations migrates the Conversations product's CONFIGURATION surface:
-// Services (as records — their own nested Roles/Users/Conversations are NOT
-// migrated, see below), the default (unscoped) account's Roles, Users,
-// Conversations (+ Participants, Messages, scoped Webhooks), account-level
-// Config Addresses, and the account Configuration / ConfigurationWebhook
-// singletons.
+// Conversations migrates the Conversations product: Services (as records), the
+// account Configuration and its Webhooks, and what the account's default
+// Service holds, which is what the unscoped API shows: Roles, Users, and
+// Conversations with their Participants, Messages and scoped Webhooks. The
+// account's address configurations come last.
 //
-// Deliberately out of scope:
-//   - Each named Service's OWN nested Roles/Users/Conversations/etc.
-//     (Services/{sid}/...) — only the default/unscoped equivalents are
-//     migrated, plus the Service records themselves. Doubling every
-//     sub-resource migration per-service was judged out of scope for this
-//     pass (owner decision).
-//   - Credentials (push notification certs/keys, APN/GCM/FCM): Twilio's read
-//     side (ConversationsV1Credential) never returns the secret material
-//     (Certificate/PrivateKey/ApiKey/Secret) that create requires — there is
-//     nothing to copy. Unlike SIP passwords, VoiceML cannot mint a valid
-//     substitute for an Apple/Google-issued credential, so this sub-resource
-//     cannot be migrated at all.
-//   - MessagingServiceSid cross-refs (on Conversations and the account
-//     Configuration) are left unset rather than bridged to an already-
-//     migrated Messaging Service — a deliberate simplification, since the
-//     field is optional and functionally secondary to the conversation/
-//     account itself.
-//   - Message event filters/triggers on scoped Webhooks: VoiceML's
-//     CreateScopedWebhookRequest has no Filters/Triggers fields (only
-//     URL/Method/FlowSid/ReplayAfter) — an SDK capability gap, not a choice
-//     made here.
+// The Configuration is applied before the Roles, Users and Conversations,
+// because it says which Service those are created in.
+//
+// References are re-pointed by name: Roles by type and friendly name, Messaging
+// Services and the default Service by friendly name. A reference that cannot be
+// resolved fails the item, since a later run would skip it as present. So does
+// a friendly name that several items share when nothing else identifies them.
+//
+// Messages are NOT replayed into a conversation that has a participant on SMS
+// or another channel, on either side: creating a message on VoiceML sends it to
+// every such participant, and nothing in the request can prevent that. These
+// histories are reported as skipped.
+//
+// Not migrated:
+//   - What the other Services hold; only the default Service's content is
+//     migrated here.
+//   - Credentials (push notification certs/keys, APN/GCM/FCM): Twilio never
+//     returns the secret material (Certificate/PrivateKey/ApiKey/Secret) that
+//     create requires, and VoiceML cannot mint a substitute for a credential
+//     issued by Apple or Google.
+//   - Message media, dates and delivery receipts, and how far a participant has
+//     read. A message with media is created without it, which its item says.
+//   - The timers of a conversation: Twilio returns the dates they expire, while
+//     create takes durations. The account's default timers are migrated.
+//   - A scoped webhook's ReplayAfter, which would send past messages to the
+//     webhook again.
+//   - Auto-creation settings of an address that voiceml-go-sdk cannot send. Such
+//     an address fails instead of being created with different behaviour.
 type Conversations struct{}
 
 // Name implements Migrator.
@@ -83,527 +93,820 @@ func (Conversations) Name() string { return "conversations" }
 
 // Migrate implements Migrator.
 func (Conversations) Migrate(ctx context.Context, c *Clients, opts Options) (Result, error) {
-	return migrateConversations(ctx, c.TwilioConversations, c.VoiceML.ConversationsV1, opts)
+	return migrateConversations(ctx, convClients{
+		src: c.TwilioConversations, dst: c.VoiceML.ConversationsV1,
+		msgSrc: c.TwilioMessaging, msgDst: c.VoiceML.MessagingV1.Services,
+		pager: c.VoiceML,
+	}, opts)
 }
 
-func migrateConversations(ctx context.Context, src conversationsSource, dst conversationsDest, opts Options) (Result, error) {
-	res := Result{Resource: "conversations"}
+// convClients are the APIs a Conversations run uses.
+type convClients struct {
+	src    conversationsSource
+	dst    conversationsDest
+	msgSrc messagingSource
+	msgDst messagingDest
+	pager  messagingPager
+}
 
-	if err := migrateConvServices(ctx, src, dst, opts, &res); err != nil {
-		return res, err
-	}
-	roleSIDByOldSID, err := migrateConvRoles(ctx, src, dst, opts, &res)
+// convRun is one run of the Conversations migrator.
+type convRun struct {
+	convClients
+	opts Options
+	res  Result
+
+	// These bridge a Twilio SID to the VoiceML SID of the same resource. In a
+	// dry run a resource that is only planned has the SID "".
+	services  map[string]string
+	roles     map[string]string
+	messaging map[string]string
+
+	// defaultService is the Twilio SID of the account's default Service.
+	defaultService string
+}
+
+func (r *convRun) add(id string, status ItemStatus, detail string) {
+	r.res.Items = append(r.res.Items, ItemResult{ID: id, Status: status, Detail: detail})
+}
+
+// created records the outcome of a create call and reports whether it worked.
+func (r *convRun) created(id string, err error) bool {
 	if err != nil {
-		return res, err
+		r.add(id, StatusFailed, err.Error())
+		return false
 	}
-	if err := migrateConvUsers(ctx, src, dst, opts, roleSIDByOldSID, &res); err != nil {
-		return res, err
-	}
-	if err := migrateConvConversations(ctx, src, dst, opts, roleSIDByOldSID, &res); err != nil {
-		return res, err
-	}
-	if err := migrateConvConfigAddresses(ctx, src, dst, opts, &res); err != nil {
-		return res, err
-	}
-	if err := migrateConvConfiguration(ctx, src, dst, opts, &res); err != nil {
-		return res, err
-	}
-
-	return res, nil
+	r.add(id, StatusCreated, "")
+	return true
 }
 
-// migrateConvServices migrates Conversation Services, idempotent by
-// friendly name.
-func migrateConvServices(ctx context.Context, src conversationsSource, dst conversationsDest, opts Options, res *Result) error {
-	services, err := src.ListService(&twconv.ListServiceParams{})
+func migrateConversations(ctx context.Context, c convClients, opts Options) (Result, error) {
+	r := &convRun{convClients: c, opts: opts, res: Result{Resource: "conversations"}}
+
+	for _, step := range []func(context.Context) error{
+		// First of all: VoiceML makes a default Messaging Service of its own as
+		// soon as the Conversations API is used, under the name Twilio uses too.
+		r.bridgeMessagingServices,
+		r.migrateServices,
+		r.migrateConfiguration,
+		r.migrateRoles,
+		r.migrateUsers,
+		r.migrateConversations,
+		r.migrateConfigAddresses,
+	} {
+		if err := step(ctx); err != nil {
+			return r.res, err
+		}
+	}
+	return r.res, nil
+}
+
+// reference resolves a Twilio SID through one of the run's bridges. No SID is
+// no reference; so is one to a resource that a dry run only plans.
+func reference(bridge map[string]string, what, twilioSID string) (*string, error) {
+	if twilioSID == "" {
+		return nil, nil
+	}
+	sid, ok := bridge[twilioSID]
+	if !ok {
+		return nil, fmt.Errorf("%s %s has no match on VoiceML; migrate it first", what, twilioSID)
+	}
+	return nonEmpty(&sid), nil
+}
+
+// bridgeMessagingServices matches Messaging Services by friendly name. In a dry
+// run one that is not on VoiceML yet counts as planned by its own migrator.
+func (r *convRun) bridgeMessagingServices(ctx context.Context) error {
+	services, err := r.msgSrc.ListService(&twmsg.ListServiceParams{})
+	if err != nil {
+		return fmt.Errorf("list Twilio messaging services: %w", err)
+	}
+	existing, err := listAllMessagingServices(ctx, r.msgDst, r.pager, voiceml.V1PageParams{})
+	if err != nil {
+		return fmt.Errorf("list VoiceML messaging services: %w", err)
+	}
+	sids := map[string][]string{}
+	for _, s := range existing {
+		sids[deref(s.FriendlyName)] = append(sids[deref(s.FriendlyName)], deref(s.Sid))
+	}
+	preferred, err := r.configuredDefault(ctx, sids, func(c *voiceml.ConversationsV1Configuration) *string {
+		return c.DefaultMessagingServiceSid
+	})
+	if err != nil {
+		return err
+	}
+
+	r.messaging = make(map[string]string, len(services))
+	shared := sharedNames(services, func(s twmsg.MessagingV1Service) string { return deref(s.FriendlyName) })
+	for _, s := range services {
+		name := deref(s.FriendlyName)
+		if name == "" || shared[name] {
+			continue
+		}
+		if sid, ok := pickSID(sids[name], preferred); ok || (r.opts.DryRun && len(sids[name]) == 0) {
+			r.messaging[deref(s.Sid)] = sid
+		}
+	}
+	return nil
+}
+
+// configuredDefault returns the default that VoiceML's Configuration names. It
+// is read only when it is needed, to tell apart items that share a name.
+func (r *convRun) configuredDefault(ctx context.Context, sids map[string][]string, field func(*voiceml.ConversationsV1Configuration) *string) (string, error) {
+	needed := false
+	for _, s := range sids {
+		needed = needed || len(s) > 1
+	}
+	if !needed {
+		return "", nil
+	}
+	cfg, err := r.dst.FetchConfiguration(ctx)
+	if err != nil {
+		return "", fmt.Errorf("fetch VoiceML configuration: %w", err)
+	}
+	return deref(field(cfg)), nil
+}
+
+// pickSID chooses among the VoiceML items of one name: the only one, or the one
+// that is preferred.
+func pickSID(sids []string, preferred string) (string, bool) {
+	if len(sids) == 1 {
+		return sids[0], true
+	}
+	for _, s := range sids {
+		if s == preferred {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+// migrateServices migrates Conversation Services, idempotent by friendly name.
+func (r *convRun) migrateServices(ctx context.Context) error {
+	services, err := r.src.ListService(&twconv.ListServiceParams{})
 	if err != nil {
 		return fmt.Errorf("list Twilio conversation services: %w", err)
 	}
-	existing, err := dst.ListServices(ctx, voiceml.V1PageParams{})
+	existing, err := completeList(ctx, r.pager, func(l *voiceml.ConversationsV1ChatServiceList) ([]voiceml.ConversationsV1ChatService, voiceml.PageLinks) {
+		return l.Services, l.Meta
+	})(r.dst.ListServices(ctx, voiceml.V1PageParams{}))
 	if err != nil {
 		return fmt.Errorf("list VoiceML conversation services: %w", err)
 	}
-	have := make(map[string]bool, len(existing.Services))
-	for _, s := range existing.Services {
-		have[deref(s.FriendlyName)] = true
+	sids := map[string][]string{}
+	for _, s := range existing {
+		sids[deref(s.FriendlyName)] = append(sids[deref(s.FriendlyName)], deref(s.Sid))
+	}
+	preferred, err := r.configuredDefault(ctx, sids, func(c *voiceml.ConversationsV1Configuration) *string {
+		return c.DefaultChatServiceSid
+	})
+	if err != nil {
+		return err
 	}
 
+	r.services = make(map[string]string, len(services))
+	shared := sharedNames(services, func(s twconv.ConversationsV1Service) string { return deref(s.FriendlyName) })
 	for _, s := range services {
 		name := deref(s.FriendlyName)
 		id := "service " + name
 
 		switch {
 		case name == "":
-			res.Items = append(res.Items, ItemResult{ID: "service", Status: StatusFailed, Detail: "source service has no friendly_name"})
-		case have[name]:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: "already present on VoiceML"})
-		case opts.DryRun:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
+			r.add("service", StatusFailed, "source service has no friendly_name")
+		case shared[name]:
+			r.add(id, StatusFailed, sharedNameDetail)
+		case len(sids[name]) > 0:
+			r.add(id, StatusSkipped, "already present on VoiceML")
+			if sid, ok := pickSID(sids[name], preferred); ok {
+				r.services[deref(s.Sid)] = sid
+			}
+		case r.opts.DryRun:
+			r.add(id, StatusPlanned, "")
+			r.services[deref(s.Sid)] = ""
 		default:
-			if _, cErr := dst.CreateService(ctx, voiceml.CreateServiceRequest{FriendlyName: name}); cErr != nil {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: cErr.Error()})
-			} else {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusCreated})
+			created, cErr := r.dst.CreateService(ctx, voiceml.CreateServiceRequest{FriendlyName: name})
+			if r.created(id, cErr) {
+				r.services[deref(s.Sid)] = deref(created.Sid)
 			}
 		}
 	}
 	return nil
 }
 
-// migrateConvRoles migrates the default (unscoped) account's Roles,
-// idempotent by friendly name. Returns a friendly-name→new-SID map so Users
-// and Participants can resolve an optional RoleSid reference.
-func migrateConvRoles(ctx context.Context, src conversationsSource, dst conversationsDest, opts Options, res *Result) (map[string]string, error) {
-	roles, err := src.ListRole(&twconv.ListRoleParams{})
+// migrateConfiguration applies the account's Configuration and its Webhooks.
+// Both always exist, so every run applies Twilio's current values again.
+//
+// If the default Service cannot be set the migrator stops: everything after
+// this would be created in the wrong Service.
+func (r *convRun) migrateConfiguration(ctx context.Context) error {
+	cfg, err := r.src.FetchConfiguration()
 	if err != nil {
-		return nil, fmt.Errorf("list Twilio conversation roles: %w", err)
+		return fmt.Errorf("fetch Twilio configuration: %w", err)
 	}
-	existing, err := dst.ListRoles(ctx, voiceml.V1PageParams{})
+	webhookCfg, err := r.src.FetchConfigurationWebhook()
 	if err != nil {
-		return nil, fmt.Errorf("list VoiceML conversation roles: %w", err)
+		return fmt.Errorf("fetch Twilio configuration webhook: %w", err)
 	}
-	sidByName := make(map[string]string, len(existing.Roles))
-	for _, r := range existing.Roles {
-		sidByName[deref(r.FriendlyName)] = deref(r.Sid)
+	r.defaultService = deref(cfg.DefaultChatServiceSid)
+	chatService, err := reference(r.services, "default conversation service", r.defaultService)
+	if err != nil {
+		return err
+	}
+	messagingService, msgErr := reference(r.messaging, "default messaging service", deref(cfg.DefaultMessagingServiceSid))
+
+	if r.opts.DryRun {
+		r.add("configuration", StatusPlanned, "")
+		r.add("configuration-webhook", StatusPlanned, "")
+	} else {
+		if _, err := r.dst.UpdateConfiguration(ctx, voiceml.UpdateConfigurationRequest{
+			DefaultChatServiceSid:      chatService,
+			DefaultMessagingServiceSid: messagingService,
+			DefaultInactiveTimer:       nonEmpty(cfg.DefaultInactiveTimer),
+			DefaultClosedTimer:         nonEmpty(cfg.DefaultClosedTimer),
+		}); err != nil {
+			return fmt.Errorf("update VoiceML configuration: %w", err)
+		}
+		r.add("configuration", StatusCreated, "")
+
+		params := voiceml.UpdateConfigurationWebhookRequest{
+			Method:         nonEmpty(webhookCfg.Method),
+			PreWebhookURL:  nonEmpty(webhookCfg.PreWebhookUrl),
+			PostWebhookURL: nonEmpty(webhookCfg.PostWebhookUrl),
+			Target:         nonEmpty(webhookCfg.Target),
+		}
+		if webhookCfg.Filters != nil {
+			params.Filters = *webhookCfg.Filters
+		}
+		_, err := r.dst.UpdateConfigurationWebhook(ctx, params)
+		r.created("configuration-webhook", err)
+	}
+	if msgErr != nil {
+		r.add("configuration default messaging service", StatusFailed, msgErr.Error())
+	}
+	return nil
+}
+
+// migrateRoles migrates the default Service's Roles, idempotent by type and
+// friendly name.
+func (r *convRun) migrateRoles(ctx context.Context) error {
+	roles, err := r.src.ListRole(&twconv.ListRoleParams{})
+	if err != nil {
+		return fmt.Errorf("list Twilio conversation roles: %w", err)
+	}
+	existing, err := completeList(ctx, r.pager, func(l *voiceml.ConversationsV1RoleList) ([]voiceml.ConversationsV1Role, voiceml.PageLinks) {
+		return l.Roles, l.Meta
+	})(r.dst.ListRoles(ctx, voiceml.V1PageParams{}))
+	if err != nil {
+		return fmt.Errorf("list VoiceML conversation roles: %w", err)
+	}
+	have := make(map[string]string, len(existing))
+	for _, e := range existing {
+		have[e.Type+"|"+deref(e.FriendlyName)] = deref(e.Sid)
 	}
 
-	// roleSIDByOldSID bridges a Twilio role SID (what User.RoleSid /
-	// Participant.RoleSid actually reference) to the new VoiceML role SID,
-	// via the friendly name the two accounts' roles share.
-	roleSIDByOldSID := make(map[string]string, len(roles))
-
-	for _, r := range roles {
-		name := deref(r.FriendlyName)
-		oldSID := deref(r.Sid)
+	r.roles = make(map[string]string, len(roles))
+	keyOf := func(role twconv.ConversationsV1Role) string { return deref(role.Type) + "|" + deref(role.FriendlyName) }
+	shared := sharedNames(roles, keyOf)
+	for _, role := range roles {
+		name, key := deref(role.FriendlyName), keyOf(role)
 		id := "role " + name
 
 		switch {
 		case name == "":
-			res.Items = append(res.Items, ItemResult{ID: "role", Status: StatusFailed, Detail: "source role has no friendly_name"})
-			continue
-		case sidByName[name] != "":
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: "already present on VoiceML"})
-		case opts.DryRun:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
-			continue
+			r.add("role", StatusFailed, "source role has no friendly_name")
+		case shared[key]:
+			r.add(id, StatusFailed, sharedNameDetail)
+		case have[key] != "":
+			r.add(id, StatusSkipped, "already present on VoiceML")
+			r.roles[deref(role.Sid)] = have[key]
+		case r.opts.DryRun:
+			r.add(id, StatusPlanned, "")
+			r.roles[deref(role.Sid)] = ""
 		default:
-			var permissions []string
-			if r.Permissions != nil {
-				permissions = *r.Permissions
+			params := voiceml.CreateRoleRequest{FriendlyName: name, Type: deref(role.Type)}
+			if role.Permissions != nil {
+				params.Permission = *role.Permissions
 			}
-			created, cErr := dst.CreateRole(ctx, voiceml.CreateRoleRequest{
-				FriendlyName: name,
-				Type:         deref(r.Type),
-				Permission:   permissions,
-			})
-			if cErr != nil {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: cErr.Error()})
-				continue
+			created, cErr := r.dst.CreateRole(ctx, params)
+			if r.created(id, cErr) {
+				r.roles[deref(role.Sid)] = deref(created.Sid)
 			}
-			sidByName[name] = deref(created.Sid)
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusCreated})
-		}
-		if oldSID != "" {
-			roleSIDByOldSID[oldSID] = sidByName[name]
 		}
 	}
-	return roleSIDByOldSID, nil
+	return nil
 }
 
-// migrateConvUsers migrates the default (unscoped) account's Users,
-// idempotent by Identity. RoleSid is bridged via roleSIDByOldSID when
-// resolvable, left unset otherwise (optional field).
-func migrateConvUsers(ctx context.Context, src conversationsSource, dst conversationsDest, opts Options, roleSIDByOldSID map[string]string, res *Result) error {
-	users, err := src.ListUser(&twconv.ListUserParams{})
+// migrateUsers migrates the default Service's Users, idempotent by Identity.
+func (r *convRun) migrateUsers(ctx context.Context) error {
+	users, err := r.src.ListUser(&twconv.ListUserParams{})
 	if err != nil {
 		return fmt.Errorf("list Twilio conversation users: %w", err)
 	}
-	existing, err := dst.ListUsers(ctx, voiceml.V1PageParams{})
+	existing, err := completeList(ctx, r.pager, func(l *voiceml.ConversationsV1UserList) ([]voiceml.ConversationsV1User, voiceml.PageLinks) {
+		return l.Users, l.Meta
+	})(r.dst.ListUsers(ctx, voiceml.V1PageParams{}))
 	if err != nil {
 		return fmt.Errorf("list VoiceML conversation users: %w", err)
 	}
-	have := make(map[string]bool, len(existing.Users))
-	for _, u := range existing.Users {
+	have := make(map[string]bool, len(existing))
+	for _, u := range existing {
 		have[deref(u.Identity)] = true
 	}
 
 	for _, u := range users {
 		identity := deref(u.Identity)
 		id := "user " + identity
+		roleSID, roleErr := reference(r.roles, "role", deref(u.RoleSid))
 
 		switch {
 		case identity == "":
-			res.Items = append(res.Items, ItemResult{ID: "user", Status: StatusFailed, Detail: "source user has no identity"})
+			r.add("user", StatusFailed, "source user has no identity")
 		case have[identity]:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: "already present on VoiceML"})
-		case opts.DryRun:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
+			r.add(id, StatusSkipped, "already present on VoiceML")
+		case roleErr != nil:
+			r.add(id, StatusFailed, roleErr.Error())
+		case r.opts.DryRun:
+			r.add(id, StatusPlanned, "")
 		default:
-			params := voiceml.CreateUserRequest{
+			_, cErr := r.dst.CreateUser(ctx, voiceml.CreateUserRequest{
 				Identity:     identity,
-				FriendlyName: u.FriendlyName,
-				Attributes:   u.Attributes,
-			}
-			if newRoleSID, ok := roleSIDByOldSID[deref(u.RoleSid)]; ok {
-				params.RoleSid = &newRoleSID
-			}
-			if _, cErr := dst.CreateUser(ctx, params); cErr != nil {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: cErr.Error()})
-			} else {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusCreated})
-			}
+				FriendlyName: nonEmpty(u.FriendlyName),
+				Attributes:   nonEmpty(u.Attributes),
+				RoleSid:      roleSID,
+			})
+			r.created(id, cErr)
 		}
 	}
 	return nil
 }
 
-// convKey returns a Conversation's natural idempotency key: UniqueName if
-// set, else FriendlyName, else "".
-func convKey(c twconv.ConversationsV1Conversation) string {
-	if k := deref(c.UniqueName); k != "" {
-		return k
+// convKey is a Conversation's natural key, "" when it has none. Only a unique
+// name is unique, so the two kinds of name are kept apart.
+func convKey(uniqueName, friendlyName *string) string {
+	switch {
+	case deref(uniqueName) != "":
+		return "unique|" + *uniqueName
+	case deref(friendlyName) != "":
+		return "friendly|" + *friendlyName
 	}
-	return deref(c.FriendlyName)
+	return ""
 }
 
-// migrateConvConversations migrates the default (unscoped) account's
-// Conversations, idempotent by UniqueName (falling back to FriendlyName),
-// then cascades into each conversation's Participants, Messages, and scoped
-// Webhooks.
-func migrateConvConversations(ctx context.Context, src conversationsSource, dst conversationsDest, opts Options, roleSIDByOldSID map[string]string, res *Result) error {
-	conversations, err := src.ListConversation(&twconv.ListConversationParams{})
+const (
+	convStateActive = "active"
+	convStateClosed = "closed"
+
+	convSharedNameDetail = "several conversations have this friendly_name and no unique_name, so they cannot be told apart; give each a unique_name on Twilio and run again"
+)
+
+// conversation is one Conversation being migrated.
+type conversation struct {
+	twilioSID string
+	label     string
+	// newSID is "" when a dry run only plans the conversation.
+	newSID string
+}
+
+// migrateConversations migrates the default Service's Conversations, idempotent
+// by UniqueName or, without one, by FriendlyName, and what each one holds.
+func (r *convRun) migrateConversations(ctx context.Context) error {
+	conversations, err := r.src.ListConversation(&twconv.ListConversationParams{})
 	if err != nil {
 		return fmt.Errorf("list Twilio conversations: %w", err)
 	}
-	existing, err := dst.ListConversations(ctx, voiceml.V1PageParams{})
+	existing, err := completeList(ctx, r.pager, func(l *voiceml.ConversationsV1ConversationList) ([]voiceml.ConversationsV1Conversation, voiceml.PageLinks) {
+		return l.Conversations, l.Meta
+	})(r.dst.ListConversations(ctx, voiceml.V1PageParams{}))
 	if err != nil {
 		return fmt.Errorf("list VoiceML conversations: %w", err)
 	}
-	sidByKey := make(map[string]string, len(existing.Conversations))
-	for _, c := range existing.Conversations {
-		key := deref(c.UniqueName)
-		if key == "" {
-			key = deref(c.FriendlyName)
-		}
-		if key != "" {
-			sidByKey[key] = deref(c.Sid)
-		}
+	existingKey := func(c voiceml.ConversationsV1Conversation) string { return convKey(c.UniqueName, c.FriendlyName) }
+	sidByKey := make(map[string]string, len(existing))
+	for _, c := range existing {
+		sidByKey[existingKey(c)] = deref(c.Sid)
 	}
+	keyOf := func(c twconv.ConversationsV1Conversation) string { return convKey(c.UniqueName, c.FriendlyName) }
+	shared, sharedThere := sharedNames(conversations, keyOf), sharedNames(existing, existingKey)
+
+	// VoiceML allows an address pair in one open conversation only. Migrating
+	// the closed ones first, and closing them, leaves the pair to the open one.
+	sort.SliceStable(conversations, func(i, j int) bool {
+		return deref(conversations[i].State) == convStateClosed && deref(conversations[j].State) != convStateClosed
+	})
 
 	for _, c := range conversations {
-		key := convKey(c)
-		id := "conversation " + key
-		var newSID string
+		key := keyOf(c)
+		_, label, _ := strings.Cut(key, "|")
+		id := "conversation " + label
+		conv := conversation{twilioSID: deref(c.Sid), label: label, newSID: sidByKey[key]}
+		messagingService, msgErr := reference(r.messaging, "messaging service", deref(c.MessagingServiceSid))
+		isNew := false
 
 		switch {
 		case key == "":
-			res.Items = append(res.Items, ItemResult{ID: "conversation", Status: StatusFailed, Detail: "source conversation has no unique_name or friendly_name"})
+			r.add("conversation "+conv.twilioSID, StatusFailed, "source conversation has no unique_name or friendly_name")
 			continue
-		case sidByKey[key] != "":
-			newSID = sidByKey[key]
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: "already present on VoiceML"})
-		case opts.DryRun:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
+		case shared[key] || sharedThere[key]:
+			r.add(id, StatusFailed, convSharedNameDetail)
+			continue
+		case conv.newSID != "":
+			r.add(id, StatusSkipped, "already present on VoiceML")
+		case msgErr != nil:
+			r.add(id, StatusFailed, msgErr.Error())
+			continue
+		case r.opts.DryRun:
+			r.add(id, StatusPlanned, "")
 		default:
-			created, cErr := dst.CreateConversation(ctx, voiceml.CreateConversationRequest{
-				FriendlyName: c.FriendlyName,
-				UniqueName:   c.UniqueName,
-				Attributes:   c.Attributes,
+			created, cErr := r.dst.CreateConversation(ctx, voiceml.CreateConversationRequest{
+				FriendlyName:        nonEmpty(c.FriendlyName),
+				UniqueName:          nonEmpty(c.UniqueName),
+				MessagingServiceSid: messagingService,
+				Attributes:          nonEmpty(c.Attributes),
 			})
-			if cErr != nil {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: cErr.Error()})
+			if !r.created(id, cErr) {
 				continue
 			}
-			newSID = deref(created.Sid)
-			sidByKey[key] = newSID
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusCreated})
+			conv.newSID, isNew = deref(created.Sid), true
 		}
 
-		if newSID == "" {
-			// Dry-run: no new/existing SID to cascade into.
-			continue
-		}
-		if err := migrateConvParticipants(ctx, src, dst, opts, roleSIDByOldSID, deref(c.Sid), key, newSID, res); err != nil {
+		if err := r.migrateContent(ctx, conv); err != nil {
 			return err
 		}
-		if err := migrateConvMessages(ctx, src, dst, opts, deref(c.Sid), key, newSID, res); err != nil {
-			return err
-		}
-		if err := migrateConvWebhooks(ctx, src, dst, opts, deref(c.Sid), key, newSID, res); err != nil {
-			return err
+		if isNew {
+			r.migrateState(ctx, conv, deref(c.State))
 		}
 	}
 	return nil
 }
 
-// participantKey returns a Participant's natural idempotency key: Identity
-// if set, else the messaging-binding address, else "".
-func participantKey(p twconv.ConversationsV1ConversationParticipant) string {
-	if k := deref(p.Identity); k != "" {
-		return k
+// migrateContent migrates what a conversation holds.
+func (r *convRun) migrateContent(ctx context.Context, conv conversation) error {
+	onChannel, err := r.migrateParticipants(ctx, conv)
+	if err != nil {
+		return err
 	}
-	if p.MessagingBinding == nil {
-		return ""
+	if err := r.migrateMessages(ctx, conv, onChannel); err != nil {
+		return err
 	}
-	binding, ok := (*p.MessagingBinding).(map[string]interface{})
-	if !ok {
-		return ""
-	}
-	addr, _ := binding["address"].(string)
-	return addr
+	return r.migrateWebhooks(ctx, conv)
 }
 
-// webhookConfigFields extracts the url/method/flow_sid fields from a scoped
-// webhook's target-dependent Configuration blob (an untyped JSON object —
-// its shape varies by Target: "webhook"/"trigger" carry url+method,
-// "studio" carries flow_sid). Any field absent for the target in question
-// comes back nil.
-func webhookConfigFields(cfg *interface{}) (url, method, flowSID *string) {
-	if cfg == nil {
-		return nil, nil, nil
+// migrateState gives a new conversation its state, once it holds everything:
+// VoiceML does not create a closed conversation. One that was there already
+// keeps its own state, which may have changed since it was migrated.
+func (r *convRun) migrateState(ctx context.Context, conv conversation, state string) {
+	if state == "" || state == convStateActive {
+		return
 	}
-	m, ok := (*cfg).(map[string]interface{})
-	if !ok {
-		return nil, nil, nil
+	if _, err := r.dst.UpdateConversation(ctx, conv.newSID, voiceml.UpdateConversationRequest{State: &state}); err != nil {
+		r.add("state of conversation "+conv.label, StatusFailed, fmt.Sprintf("left active, set it to %s by hand: %v", state, err))
 	}
-	if v, ok := m["url"].(string); ok {
-		url = &v
-	}
-	if v, ok := m["method"].(string); ok {
-		method = &v
-	}
-	if v, ok := m["flow_sid"].(string); ok {
-		flowSID = &v
-	}
-	return url, method, flowSID
 }
 
-func migrateConvParticipants(ctx context.Context, src conversationsSource, dst conversationsDest, opts Options, roleSIDByOldSID map[string]string, twilioConvSID, convLabel, newConvSID string, res *Result) error {
-	participants, err := src.ListConversationParticipant(twilioConvSID, &twconv.ListConversationParticipantParams{})
-	if err != nil {
-		return fmt.Errorf("list Twilio participants for conversation %s: %w", convLabel, err)
+// binding is a Participant's address on SMS or another channel.
+type binding struct{ address, proxy, projected string }
+
+// participantBinding reads a Participant's messaging_binding, an untyped object
+// on both sides. A chat participant has none.
+func participantBinding(raw map[string]any) binding {
+	var b binding
+	b.address, _ = raw["address"].(string)
+	b.proxy, _ = raw["proxy_address"].(string)
+	b.projected, _ = raw["projected_address"].(string)
+	return b
+}
+
+// onChannel reports whether messages to the participant leave the platform.
+func (b binding) onChannel() bool { return b != binding{} }
+
+// object reads one of twilio-go's untyped JSON objects; anything else is empty.
+func object(v *interface{}) map[string]any {
+	if v == nil {
+		return nil
 	}
-	existing, err := dst.ListParticipants(ctx, newConvSID, voiceml.V1PageParams{})
-	if err != nil {
-		return fmt.Errorf("list VoiceML participants: %w", err)
+	m, _ := (*v).(map[string]any)
+	return m
+}
+
+// participantKey is a Participant's natural key: the identity, else the
+// address. The label is for people. Both are "" when it has neither.
+func participantKey(identity *string, b binding) (key, label string) {
+	if v := deref(identity); v != "" {
+		return "identity|" + v, v
 	}
-	have := make(map[string]bool, len(existing.Participants))
-	for _, p := range existing.Participants {
-		key := deref(p.Identity)
-		if key == "" {
-			// A nil map reads as no address, as does a non-string value.
-			key, _ = p.MessagingBinding["address"].(string)
-		}
-		if key != "" {
-			have[key] = true
-		}
+	if b.address != "" {
+		return "address|" + b.address, b.address
+	}
+	return "", ""
+}
+
+func (r *convRun) existingParticipants(ctx context.Context, conv conversation) ([]voiceml.ConversationsV1ConversationParticipant, error) {
+	if conv.newSID == "" {
+		return nil, nil
+	}
+	existing, err := completeList(ctx, r.pager, func(l *voiceml.ConversationsV1ConversationParticipantList) ([]voiceml.ConversationsV1ConversationParticipant, voiceml.PageLinks) {
+		return l.Participants, l.Meta
+	})(r.dst.ListParticipants(ctx, conv.newSID, voiceml.V1PageParams{}))
+	if err != nil {
+		return nil, fmt.Errorf("list VoiceML participants: %w", err)
+	}
+	return existing, nil
+}
+
+// migrateParticipants migrates a conversation's Participants, idempotent by
+// identity or address. It reports whether any of them, on Twilio, is on SMS or
+// another channel.
+func (r *convRun) migrateParticipants(ctx context.Context, conv conversation) (onChannel bool, err error) {
+	participants, err := r.src.ListConversationParticipant(conv.twilioSID, &twconv.ListConversationParticipantParams{})
+	if err != nil {
+		return false, fmt.Errorf("list Twilio participants for conversation %s: %w", conv.label, err)
+	}
+	existing, err := r.existingParticipants(ctx, conv)
+	if err != nil {
+		return false, err
+	}
+	have := make(map[string]bool, len(existing))
+	for _, p := range existing {
+		key, _ := participantKey(p.Identity, participantBinding(p.MessagingBinding))
+		have[key] = true
 	}
 
 	for _, p := range participants {
-		key := participantKey(p)
-		id := "participant " + key + " (" + convLabel + ")"
+		b := participantBinding(object(p.MessagingBinding))
+		onChannel = onChannel || b.onChannel()
+		key, label := participantKey(p.Identity, b)
+		id := "participant " + label + " (" + conv.label + ")"
+		roleSID, roleErr := reference(r.roles, "role", deref(p.RoleSid))
 
 		switch {
 		case key == "":
-			res.Items = append(res.Items, ItemResult{ID: "participant (" + convLabel + ")", Status: StatusFailed, Detail: "source participant has no identity or messaging-binding address"})
+			r.add("participant ("+conv.label+")", StatusFailed, "source participant has no identity or messaging-binding address")
 		case have[key]:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: "already present on VoiceML"})
-		case opts.DryRun:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
+			r.add(id, StatusSkipped, "already present on VoiceML")
+		case roleErr != nil:
+			r.add(id, StatusFailed, roleErr.Error())
+		case r.opts.DryRun:
+			r.add(id, StatusPlanned, "")
 		default:
-			params := voiceml.CreateParticipantRequest{
-				Identity:   p.Identity,
-				Attributes: p.Attributes,
-			}
-			if newRoleSID, ok := roleSIDByOldSID[deref(p.RoleSid)]; ok {
-				params.RoleSid = &newRoleSID
-			}
-			if _, cErr := dst.CreateParticipant(ctx, newConvSID, params); cErr != nil {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: cErr.Error()})
-			} else {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusCreated})
-			}
+			_, cErr := r.dst.CreateParticipant(ctx, conv.newSID, voiceml.CreateParticipantRequest{
+				Identity:                         nonEmpty(p.Identity),
+				Attributes:                       nonEmpty(p.Attributes),
+				RoleSid:                          roleSID,
+				MessagingBindingAddress:          nonEmpty(&b.address),
+				MessagingBindingProxyAddress:     nonEmpty(&b.proxy),
+				MessagingBindingProjectedAddress: nonEmpty(&b.projected),
+			})
+			r.created(id, cErr)
 		}
 	}
-	return nil
+	return onChannel, nil
 }
 
-// migrateConvMessages migrates a conversation's Messages. Twilio message
-// SIDs are opaque and there is no other stable per-message natural key, so
-// idempotency is a coarse conversation-level count check: if VoiceML already
-// has at least as many messages as Twilio for this conversation, the whole
-// batch is treated as already migrated (one Skipped item); otherwise every
-// Twilio message is created in order (one item each).
-func migrateConvMessages(ctx context.Context, src conversationsSource, dst conversationsDest, opts Options, twilioConvSID, convLabel, newConvSID string, res *Result) error {
-	messages, err := src.ListConversationMessage(twilioConvSID, &twconv.ListConversationMessageParams{})
+// anyOnChannel reports whether a message created now would be sent to someone.
+func (r *convRun) anyOnChannel(ctx context.Context, conv conversation) (bool, error) {
+	existing, err := r.existingParticipants(ctx, conv)
 	if err != nil {
-		return fmt.Errorf("list Twilio messages for conversation %s: %w", convLabel, err)
+		return false, err
 	}
-	existing, err := dst.ListMessages(ctx, newConvSID, voiceml.V1PageParams{})
+	for _, p := range existing {
+		if participantBinding(p.MessagingBinding).onChannel() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// migrateMessages replays a conversation's Messages in order, but never into a
+// conversation from which VoiceML would send them on (see Conversations);
+// onChannel says that Twilio's side is such a conversation.
+//
+// Messages have no natural key. As they are created in order, those already on
+// VoiceML are taken to be the first ones, and a run stops at the first failure
+// so that the next one can carry on from there.
+func (r *convRun) migrateMessages(ctx context.Context, conv conversation, onChannel bool) error {
+	messages, err := r.src.ListConversationMessage(conv.twilioSID, &twconv.ListConversationMessageParams{})
 	if err != nil {
-		return fmt.Errorf("list VoiceML messages: %w", err)
+		return fmt.Errorf("list Twilio messages for conversation %s: %w", conv.label, err)
+	}
+	if len(messages) == 0 {
+		return nil
+	}
+	id := "messages (" + conv.label + ")"
+
+	// Read again even though the participants were just migrated: this is what
+	// stands between an old conversation and texting everyone in it.
+	onChannelThere, err := r.anyOnChannel(ctx, conv)
+	if err != nil {
+		return err
+	}
+	if onChannel || onChannelThere {
+		r.add(id, StatusSkipped, fmt.Sprintf("%d message(s) not migrated: the conversation has participants on SMS or another channel, and VoiceML would send them every message", len(messages)))
+		return nil
 	}
 
-	id := "messages (" + convLabel + ")"
+	done, err := r.countMessages(ctx, conv)
+	if err != nil {
+		return err
+	}
 	switch {
-	case len(existing.Messages) >= len(messages):
-		res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: fmt.Sprintf("VoiceML already has %d/%d messages", len(existing.Messages), len(messages))})
+	case done >= len(messages):
+		r.add(id, StatusSkipped, "already present on VoiceML")
 		return nil
-	case opts.DryRun:
-		res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned, Detail: fmt.Sprintf("%d message(s) would be created", len(messages))})
+	case r.opts.DryRun:
+		r.add(id, StatusPlanned, fmt.Sprintf("%d message(s) would be created", len(messages)-done))
 		return nil
 	}
 
-	for i, m := range messages {
-		mid := fmt.Sprintf("message %d (%s)", i, convLabel)
-		if _, cErr := dst.CreateMessage(ctx, newConvSID, voiceml.CreateMessageRequest{
-			Author:     m.Author,
-			Body:       m.Body,
-			Attributes: m.Attributes,
+	for i, m := range messages[done:] {
+		mid := fmt.Sprintf("message %d (%s)", done+i, conv.label)
+		if _, cErr := r.dst.CreateMessage(ctx, conv.newSID, voiceml.CreateMessageRequest{
+			Author:     nonEmpty(m.Author),
+			Body:       nonEmpty(m.Body),
+			Attributes: nonEmpty(m.Attributes),
 		}); cErr != nil {
-			res.Items = append(res.Items, ItemResult{ID: mid, Status: StatusFailed, Detail: cErr.Error()})
-		} else {
-			res.Items = append(res.Items, ItemResult{ID: mid, Status: StatusCreated})
+			r.add(mid, StatusFailed, fmt.Sprintf("%v; %d later message(s) held back to keep the order, run again to continue", cErr, len(messages)-done-i-1))
+			return nil
 		}
+		detail := ""
+		if m.Media != nil && len(*m.Media) > 0 {
+			detail = "created without its media"
+		}
+		r.add(mid, StatusCreated, detail)
 	}
 	return nil
 }
 
-// migrateConvWebhooks migrates a conversation's scoped Webhooks, idempotent
-// by Target. VoiceML's CreateScopedWebhookRequest has no Filters/Triggers
-// fields (an SDK capability gap), so only URL/Method/FlowSid carry over.
-func migrateConvWebhooks(ctx context.Context, src conversationsSource, dst conversationsDest, opts Options, twilioConvSID, convLabel, newConvSID string, res *Result) error {
-	webhooks, err := src.ListConversationScopedWebhook(twilioConvSID, &twconv.ListConversationScopedWebhookParams{})
-	if err != nil {
-		return fmt.Errorf("list Twilio webhooks for conversation %s: %w", convLabel, err)
+func (r *convRun) countMessages(ctx context.Context, conv conversation) (int, error) {
+	if conv.newSID == "" {
+		return 0, nil
 	}
-	existing, err := dst.ListScopedWebhooks(ctx, newConvSID, voiceml.V1PageParams{})
+	existing, err := completeList(ctx, r.pager, func(l *voiceml.ConversationsV1ConversationMessageList) ([]voiceml.ConversationsV1ConversationMessage, voiceml.PageLinks) {
+		return l.Messages, l.Meta
+	})(r.dst.ListMessages(ctx, conv.newSID, voiceml.V1PageParams{}))
 	if err != nil {
-		return fmt.Errorf("list VoiceML webhooks: %w", err)
+		return 0, fmt.Errorf("list VoiceML messages: %w", err)
 	}
-	have := make(map[string]bool, len(existing.Webhooks))
-	for _, w := range existing.Webhooks {
-		have[deref(w.Target)] = true
+	return len(existing), nil
+}
+
+// webhookConfig is a scoped webhook's configuration: a flow for a studio
+// webhook, a URL with filters or triggers for the others.
+type webhookConfig struct {
+	url, method, flowSID string
+	filters, triggers    []string
+}
+
+func webhookConfigOf(raw map[string]any) webhookConfig {
+	var c webhookConfig
+	c.url, _ = raw["url"].(string)
+	c.method, _ = raw["method"].(string)
+	c.flowSID, _ = raw["flow_sid"].(string)
+	c.filters = stringList(raw["filters"])
+	c.triggers = stringList(raw["triggers"])
+	return c
+}
+
+// stringList reads a JSON array of strings; anything else is empty.
+func stringList(v any) []string {
+	items, _ := v.([]any)
+	var out []string
+	for _, it := range items {
+		if s, ok := it.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// webhookKey identifies a scoped webhook within its conversation.
+func webhookKey(target string, c webhookConfig) string {
+	return strings.ToLower(target) + "|" + c.url + "|" + c.flowSID
+}
+
+// migrateWebhooks migrates a conversation's scoped Webhooks, idempotent by
+// target and URL or flow.
+func (r *convRun) migrateWebhooks(ctx context.Context, conv conversation) error {
+	webhooks, err := r.src.ListConversationScopedWebhook(conv.twilioSID, &twconv.ListConversationScopedWebhookParams{})
+	if err != nil {
+		return fmt.Errorf("list Twilio webhooks for conversation %s: %w", conv.label, err)
+	}
+	have := map[string]bool{}
+	if conv.newSID != "" {
+		existing, err := completeList(ctx, r.pager, func(l *voiceml.ConversationsV1ConversationScopedWebhookList) ([]voiceml.ConversationsV1ConversationScopedWebhook, voiceml.PageLinks) {
+			return l.Webhooks, l.Meta
+		})(r.dst.ListScopedWebhooks(ctx, conv.newSID, voiceml.V1PageParams{}))
+		if err != nil {
+			return fmt.Errorf("list VoiceML webhooks: %w", err)
+		}
+		for _, w := range existing {
+			have[webhookKey(deref(w.Target), webhookConfigOf(w.Configuration))] = true
+		}
 	}
 
 	for _, w := range webhooks {
-		target := deref(w.Target)
-		id := "webhook " + target + " (" + convLabel + ")"
+		target, cfg := deref(w.Target), webhookConfigOf(object(w.Configuration))
+		id := "webhook " + target + " " + cfg.url + cfg.flowSID + " (" + conv.label + ")"
 
 		switch {
 		case target == "":
-			res.Items = append(res.Items, ItemResult{ID: "webhook (" + convLabel + ")", Status: StatusFailed, Detail: "source webhook has no target"})
-		case have[target]:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: "already present on VoiceML"})
-		case opts.DryRun:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
+			r.add("webhook ("+conv.label+")", StatusFailed, "source webhook has no target")
+		case have[webhookKey(target, cfg)]:
+			r.add(id, StatusSkipped, "already present on VoiceML")
+		case r.opts.DryRun:
+			r.add(id, StatusPlanned, "")
 		default:
-			cfgURL, cfgMethod, cfgFlowSid := webhookConfigFields(w.Configuration)
-			if _, cErr := dst.CreateScopedWebhook(ctx, newConvSID, voiceml.CreateScopedWebhookRequest{
-				Target:               target,
-				ConfigurationURL:     cfgURL,
-				ConfigurationMethod:  cfgMethod,
-				ConfigurationFlowSid: cfgFlowSid,
-			}); cErr != nil {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: cErr.Error()})
-			} else {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusCreated})
-			}
+			_, cErr := r.dst.CreateScopedWebhook(ctx, conv.newSID, voiceml.CreateScopedWebhookRequest{
+				Target:                target,
+				ConfigurationURL:      nonEmpty(&cfg.url),
+				ConfigurationMethod:   nonEmpty(&cfg.method),
+				ConfigurationFlowSid:  nonEmpty(&cfg.flowSID),
+				ConfigurationFilters:  cfg.filters,
+				ConfigurationTriggers: cfg.triggers,
+			})
+			r.created(id, cErr)
 		}
 	}
 	return nil
 }
 
-// migrateConvConfigAddresses migrates account-level Config Addresses,
-// idempotent by (Type, Address).
-func migrateConvConfigAddresses(ctx context.Context, src conversationsSource, dst conversationsDest, opts Options, res *Result) error {
-	addresses, err := src.ListConfigurationAddress(&twconv.ListConfigurationAddressParams{})
+// errAutoCreation refuses an address whose new conversations would behave
+// differently on VoiceML.
+var errAutoCreation = errors.New("its auto-creation settings cannot be sent with voiceml-go-sdk; create this address by hand")
+
+// configAddressParams maps an address configuration onto VoiceML's create body.
+// defaultService is the Service Twilio uses when an address names none.
+func configAddressParams(a twconv.ConversationsV1ConfigurationAddress, defaultService string) (voiceml.CreateConfigAddressRequest, error) {
+	params := voiceml.CreateConfigAddressRequest{
+		Type:           deref(a.Type),
+		Address:        deref(a.Address),
+		FriendlyName:   nonEmpty(a.FriendlyName),
+		AddressCountry: nonEmpty(a.AddressCountry),
+	}
+	auto := object(a.AutoCreation)
+	enabled, _ := auto["enabled"].(bool)
+	if !enabled {
+		return params, nil
+	}
+
+	text := func(field string) string { s, _ := auto[field].(string); return s }
+	var lost []string
+	if s := text("conversation_service_sid"); s != "" && s != defaultService {
+		lost = append(lost, "conversation_service_sid")
+	}
+	if s := text("webhook_method"); s != "" && !strings.EqualFold(s, "POST") { // VoiceML's default
+		lost = append(lost, "webhook_method")
+	}
+	if text("studio_flow_sid") != "" {
+		lost = append(lost, "studio_flow_sid")
+	}
+	if len(stringList(auto["webhook_filters"])) > 0 {
+		lost = append(lost, "webhook_filters")
+	}
+	if len(lost) > 0 {
+		return params, fmt.Errorf("%w (%s)", errAutoCreation, strings.Join(lost, ", "))
+	}
+
+	kind, url := text("type"), text("webhook_url")
+	params.AutoCreationEnabled = &enabled
+	params.AutoCreationType = nonEmpty(&kind)
+	params.AutoCreationWebhookURL = nonEmpty(&url)
+	return params, nil
+}
+
+// migrateConfigAddresses migrates the account's address configurations,
+// idempotent by type and address.
+func (r *convRun) migrateConfigAddresses(ctx context.Context) error {
+	addresses, err := r.src.ListConfigurationAddress(&twconv.ListConfigurationAddressParams{})
 	if err != nil {
 		return fmt.Errorf("list Twilio config addresses: %w", err)
 	}
-	existing, err := dst.ListConfigAddresses(ctx, voiceml.V1PageParams{})
+	existing, err := completeList(ctx, r.pager, func(l *voiceml.ConversationsV1ConfigAddressList) ([]voiceml.ConversationsV1ConfigAddress, voiceml.PageLinks) {
+		return l.AddressConfigurations, l.Meta
+	})(r.dst.ListConfigAddresses(ctx, voiceml.V1PageParams{}))
 	if err != nil {
 		return fmt.Errorf("list VoiceML config addresses: %w", err)
 	}
-	have := make(map[string]bool, len(existing.AddressConfigurations))
-	for _, a := range existing.AddressConfigurations {
+	have := make(map[string]bool, len(existing))
+	for _, a := range existing {
 		have[deref(a.Type)+"|"+deref(a.Address)] = true
 	}
 
 	for _, a := range addresses {
-		typ := deref(a.Type)
-		addr := deref(a.Address)
-		key := typ + "|" + addr
-		id := "config-address " + addr + " (" + typ + ")"
+		params, pErr := configAddressParams(a, r.defaultService)
+		id := "config-address " + params.Address + " (" + params.Type + ")"
 
 		switch {
-		case addr == "" || typ == "":
-			res.Items = append(res.Items, ItemResult{ID: "config-address", Status: StatusFailed, Detail: "source config address has no type or address"})
-		case have[key]:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: "already present on VoiceML"})
-		case opts.DryRun:
-			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
+		case params.Address == "" || params.Type == "":
+			r.add("config-address", StatusFailed, "source config address has no type or address")
+		case have[params.Type+"|"+params.Address]:
+			r.add(id, StatusSkipped, "already present on VoiceML")
+		case pErr != nil:
+			r.add(id, StatusFailed, pErr.Error())
+		case r.opts.DryRun:
+			r.add(id, StatusPlanned, "")
 		default:
-			if _, cErr := dst.CreateConfigAddress(ctx, voiceml.CreateConfigAddressRequest{
-				Type:         typ,
-				Address:      addr,
-				FriendlyName: a.FriendlyName,
-			}); cErr != nil {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: cErr.Error()})
-			} else {
-				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusCreated})
-			}
+			_, cErr := r.dst.CreateConfigAddress(ctx, params)
+			r.created(id, cErr)
 		}
 	}
-	return nil
-}
-
-// migrateConvConfiguration syncs the account-level Configuration and
-// ConfigurationWebhook singletons. There is no "already present" concept for
-// a singleton — every run re-applies Twilio's current values (skipped
-// entirely under DryRun, like every other write in this tool).
-func migrateConvConfiguration(ctx context.Context, src conversationsSource, dst conversationsDest, opts Options, res *Result) error {
-	cfg, err := src.FetchConfiguration()
-	if err != nil {
-		return fmt.Errorf("fetch Twilio configuration: %w", err)
-	}
-	webhookCfg, err := src.FetchConfigurationWebhook()
-	if err != nil {
-		return fmt.Errorf("fetch Twilio configuration webhook: %w", err)
-	}
-
-	if opts.DryRun {
-		res.Items = append(res.Items,
-			ItemResult{ID: "configuration", Status: StatusPlanned},
-			ItemResult{ID: "configuration-webhook", Status: StatusPlanned},
-		)
-		return nil
-	}
-
-	if _, cErr := dst.UpdateConfiguration(ctx, voiceml.UpdateConfigurationRequest{
-		DefaultInactiveTimer: cfg.DefaultInactiveTimer,
-		DefaultClosedTimer:   cfg.DefaultClosedTimer,
-	}); cErr != nil {
-		res.Items = append(res.Items, ItemResult{ID: "configuration", Status: StatusFailed, Detail: cErr.Error()})
-	} else {
-		res.Items = append(res.Items, ItemResult{ID: "configuration", Status: StatusCreated})
-	}
-
-	var filters []string
-	if webhookCfg.Filters != nil {
-		filters = *webhookCfg.Filters
-	}
-	if _, cErr := dst.UpdateConfigurationWebhook(ctx, voiceml.UpdateConfigurationWebhookRequest{
-		Method:         webhookCfg.Method,
-		Filters:        filters,
-		PreWebhookURL:  webhookCfg.PreWebhookUrl,
-		PostWebhookURL: webhookCfg.PostWebhookUrl,
-		Target:         webhookCfg.Target,
-	}); cErr != nil {
-		res.Items = append(res.Items, ItemResult{ID: "configuration-webhook", Status: StatusFailed, Detail: cErr.Error()})
-	} else {
-		res.Items = append(res.Items, ItemResult{ID: "configuration-webhook", Status: StatusCreated})
-	}
-
 	return nil
 }
