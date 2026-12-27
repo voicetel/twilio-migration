@@ -148,12 +148,13 @@ func (f *fakeSIPCredLists) CreateCredential(_ context.Context, listSID string, p
 }
 
 type fakeSIPACLs struct {
-	existing   []voiceml.SIPIpAccessControlList
-	existingIP []voiceml.SIPIpAddress
-	created    []string
-	ips        []voiceml.CreateSIPIpAddressParams
-	ipListID   []string // ACL SID each IP was created under
-	nextSID    int
+	existing            []voiceml.SIPIpAccessControlList
+	existingIP          []voiceml.SIPIpAddress
+	created             []string
+	ips                 []voiceml.CreateSIPIpAddressParams
+	ipListID            []string // ACL SID each IP was created under
+	nextSID             int
+	requireFriendlyName bool // enforce VoiceML's non-empty FriendlyName rule and persist created IPs
 
 	listErr, createErr, listIPErr, createIPErr error
 }
@@ -182,9 +183,23 @@ func (f *fakeSIPACLs) CreateIpAddress(_ context.Context, aclSID string, p voicem
 	if f.createIPErr != nil {
 		return nil, f.createIPErr
 	}
+	if f.requireFriendlyName && p.FriendlyName == "" {
+		return nil, &voiceml.APIError{StatusCode: http.StatusBadRequest, Code: 20001, Message: "FriendlyName and IpAddress are required"}
+	}
 	f.ips = append(f.ips, p)
 	f.ipListID = append(f.ipListID, aclSID)
-	return &voiceml.SIPIpAddress{IpAddress: strp(p.IpAddress)}, nil
+	created := voiceml.SIPIpAddress{
+		Sid:          strp(fmt.Sprintf("IPnew%d", len(f.ips))),
+		FriendlyName: strp(p.FriendlyName),
+		IpAddress:    strp(p.IpAddress),
+	}
+	if p.CidrPrefixLength != nil {
+		created.CidrPrefixLength = *p.CidrPrefixLength
+	}
+	if f.requireFriendlyName {
+		f.existingIP = append(f.existingIP, created)
+	}
+	return &created, nil
 }
 
 type fakeSIPDomains struct {
@@ -699,6 +714,101 @@ func TestMigrateIPAddresses_PrefixLengthTellsEntriesApart(t *testing.T) {
 	if len(acls.ips) != 1 || voiceml.IntValue(acls.ips[0].CidrPrefixLength) != 24 {
 		t.Errorf("created=%+v, want the /24", acls.ips)
 	}
+}
+
+func TestMigrateIPAddresses_EmptyFriendlyNameFallback(t *testing.T) {
+	t.Run("fake enforces VoiceML friendly name rule", func(t *testing.T) {
+		acls := &fakeSIPACLs{requireFriendlyName: true}
+		_, err := acls.CreateIpAddress(context.Background(), "ALnew", voiceml.CreateSIPIpAddressParams{IpAddress: "199.101.184.146"})
+		var apiErr *voiceml.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest || apiErr.Code != 20001 {
+			t.Fatalf("expected HTTP 400 code 20001 APIError, got %v", err)
+		}
+	})
+
+	t.Run("empty friendly name falls back to IP and second run skips", func(t *testing.T) {
+		src := fakeSIPSource{ips: map[string][]twapi.ApiV2010SipIpAddress{"AL1": {
+			{IpAddress: strp("199.101.184.146"), FriendlyName: strp(""), CidrPrefixLength: 32},
+		}}}
+		acls := &fakeSIPACLs{requireFriendlyName: true}
+		r := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, acls, Options{})
+		if err := r.migrateIPAddresses("AL1", "sbc.nc", "ALnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		want := []ItemResult{{ID: "ip 199.101.184.146 (sbc.nc)", Status: StatusCreated}}
+		if !slices.Equal(r.res.Items, want) || r.res.Count(StatusFailed) != 0 {
+			t.Fatalf("items=%+v, want %+v and zero failed", r.res.Items, want)
+		}
+		if len(acls.ips) != 1 || acls.ips[0].FriendlyName != "199.101.184.146" || acls.ips[0].IpAddress != "199.101.184.146" {
+			t.Fatalf("CreateIpAddress params=%+v, want FriendlyName and IpAddress both 199.101.184.146", acls.ips)
+		}
+
+		r2 := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, acls, Options{})
+		if err := r2.migrateIPAddresses("AL1", "sbc.nc", "ALnew"); err != nil {
+			t.Fatalf("second migrate: %v", err)
+		}
+		wantSecond := []ItemResult{{ID: "ip 199.101.184.146 (sbc.nc)", Status: StatusSkipped, Detail: "already present on VoiceML"}}
+		if !slices.Equal(r2.res.Items, wantSecond) {
+			t.Errorf("second run items=%+v, want %+v", r2.res.Items, wantSecond)
+		}
+		if len(acls.ips) != 1 {
+			t.Errorf("CreateIpAddress called %d times across both runs, want 1", len(acls.ips))
+		}
+	})
+
+	t.Run("nil friendly name falls back to IP", func(t *testing.T) {
+		src := fakeSIPSource{ips: map[string][]twapi.ApiV2010SipIpAddress{"AL1": {
+			{IpAddress: strp("204.77.3.60"), FriendlyName: nil, CidrPrefixLength: 32},
+		}}}
+		acls := &fakeSIPACLs{requireFriendlyName: true}
+		r := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, acls, Options{})
+		if err := r.migrateIPAddresses("AL1", "sbc.nv", "ALnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if r.res.Count(StatusCreated) != 1 || r.res.Count(StatusFailed) != 0 {
+			t.Fatalf("items=%+v, want 1 created and 0 failed", r.res.Items)
+		}
+		if len(acls.ips) != 1 || acls.ips[0].FriendlyName != "204.77.3.60" || acls.ips[0].IpAddress != "204.77.3.60" {
+			t.Errorf("CreateIpAddress params=%+v, want FriendlyName and IpAddress both 204.77.3.60", acls.ips)
+		}
+	})
+
+	t.Run("non-empty friendly name is preserved", func(t *testing.T) {
+		src := fakeSIPSource{ips: map[string][]twapi.ApiV2010SipIpAddress{"AL1": {
+			{IpAddress: strp("94.75.246.200"), FriendlyName: strp("edge-host"), CidrPrefixLength: 32},
+		}}}
+		acls := &fakeSIPACLs{requireFriendlyName: true}
+		r := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, acls, Options{})
+		if err := r.migrateIPAddresses("AL1", "sbc.eu", "ALnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if r.res.Count(StatusCreated) != 1 || r.res.Count(StatusFailed) != 0 {
+			t.Fatalf("items=%+v, want 1 created and 0 failed", r.res.Items)
+		}
+		if len(acls.ips) != 1 || acls.ips[0].FriendlyName != "edge-host" || acls.ips[0].IpAddress != "94.75.246.200" {
+			t.Errorf("CreateIpAddress params=%+v, want FriendlyName edge-host", acls.ips)
+		}
+	})
+
+	t.Run("zero prefix length omits CidrPrefixLength and still falls back", func(t *testing.T) {
+		src := fakeSIPSource{ips: map[string][]twapi.ApiV2010SipIpAddress{"AL1": {
+			{IpAddress: strp("203.0.113.9"), FriendlyName: strp(""), CidrPrefixLength: 0},
+		}}}
+		acls := &fakeSIPACLs{requireFriendlyName: true}
+		r := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, acls, Options{})
+		if err := r.migrateIPAddresses("AL1", "Office", "ALnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if r.res.Count(StatusCreated) != 1 || r.res.Count(StatusFailed) != 0 {
+			t.Fatalf("items=%+v, want 1 created and 0 failed", r.res.Items)
+		}
+		if len(acls.ips) != 1 || acls.ips[0].CidrPrefixLength != nil {
+			t.Fatalf("expected nil CidrPrefixLength, got %+v", acls.ips)
+		}
+		if acls.ips[0].FriendlyName != "203.0.113.9" || acls.ips[0].IpAddress != "203.0.113.9" {
+			t.Errorf("CreateIpAddress params=%+v, want FriendlyName and IpAddress both 203.0.113.9", acls.ips[0])
+		}
+	})
 }
 
 // --- migrateDomains branch coverage ---

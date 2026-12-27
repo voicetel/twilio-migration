@@ -70,7 +70,9 @@ type sipPager interface {
 // TransferCallerId, TransferMode, Recording and MessageWaiting settings are
 // extensions with no Twilio source; Twilio's AuthType, ApiVersion, Sid, Uri and
 // subresource metadata have no create destination. ByocTrunkSid is linked
-// later by the byoc-trunks migrator (#15).
+// later by the byoc-trunks migrator (#15). ACL IP entries whose Twilio friendly
+// name is empty use the IP address itself as FriendlyName, which VoiceML
+// requires to be non-empty.
 type SIP struct{}
 
 // Name implements Migrator.
@@ -311,7 +313,9 @@ func (r *sipRun) migrateAccessControlLists() error {
 }
 
 // migrateIPAddresses copies the IP entries of a Twilio ACL into the VoiceML ACL.
-// Idempotent by IP address and prefix length.
+// Idempotent by IP address and prefix length. When Twilio's ACL IP entry has an
+// empty (or nil) friendly name, the IP address itself is used as FriendlyName
+// because VoiceML requires a non-empty friendly name.
 func (r *sipRun) migrateIPAddresses(twilioACLSid, aclLabel, voicemlACLSid string) error {
 	addrs, err := r.src.ListSipIpAddress(twilioACLSid, &twapi.ListSipIpAddressParams{})
 	if err != nil {
@@ -338,8 +342,12 @@ func (r *sipRun) migrateIPAddresses(twilioACLSid, aclLabel, voicemlACLSid string
 		case r.opts.DryRun:
 			r.add(id, StatusPlanned, "")
 		default:
+			friendlyName := deref(ip.FriendlyName)
+			if friendlyName == "" {
+				friendlyName = addr
+			}
 			params := voiceml.CreateSIPIpAddressParams{
-				FriendlyName: deref(ip.FriendlyName),
+				FriendlyName: friendlyName,
 				IpAddress:    addr,
 			}
 			if ip.CidrPrefixLength > 0 {
