@@ -365,6 +365,7 @@ func TestMigrateSIP_FullGraph(t *testing.T) {
 
 func TestMigrateSIP_DryRun(t *testing.T) {
 	src := sampleSIPSource()
+	src.regMaps = map[string][]twapi.ApiV2010SipAuthRegistrationsCredentialListMapping{"SDold": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}}
 	domains, credLists, acls := &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}
 
 	res, err := migrateSIP(context.Background(), src, domains, credLists, acls, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{DryRun: true})
@@ -374,10 +375,89 @@ func TestMigrateSIP_DryRun(t *testing.T) {
 	if len(credLists.created) != 0 || len(domains.created) != 0 || len(acls.created) != 0 {
 		t.Errorf("dry run must not write")
 	}
-	if res.Count(StatusPlanned) == 0 {
-		t.Errorf("expected planned items in dry run: %+v", res)
+	if len(credLists.credentials) != 0 || len(acls.ips) != 0 || domains.credMapCalls != 0 || domains.aclMapCalls != 0 || domains.regMapCalls != 0 {
+		t.Errorf("dry run read or wrote what is only planned: %+v %+v %+v", credLists, acls, domains)
 	}
-	// Mappings are skipped in dry-run because the domain has no new SID yet.
+	// The plan names everything that a real run creates.
+	for _, id := range []string{
+		"credential-list Phones", "credential 7501 (Phones)", "ip-acl Office", "ip 203.0.113.4 (Office)",
+		"domain acme.vml.voice.tel -> acme.vml.voice.tel", "cred-list-mapping Phones (CLold) -> acme.vml.voice.tel",
+		"registration-mapping Phones (CLold) -> acme.vml.voice.tel", "ip-acl-mapping Office (ALold) -> acme.vml.voice.tel",
+	} {
+		wantItem(t, res, id, StatusPlanned, "")
+	}
+	if len(res.Items) != 8 {
+		t.Errorf("want 8 items, got %+v", res.Items)
+	}
+}
+
+// The domain is on VoiceML already, but its lists are not.
+func TestMigrateSIP_DryRunMapsPlannedLists(t *testing.T) {
+	src := sampleSIPSource()
+	src.credMaps["SDold"] = append(src.credMaps["SDold"], twapi.ApiV2010SipCredentialListMapping{Sid: strp("CLgone"), FriendlyName: strp("Gone")})
+	domains := &fakeSIPDomains{existing: []voiceml.SIPDomain{{Sid: strp("SDx"), DomainName: strp("acme.vml.voice.tel")}}}
+
+	res, err := migrateSIP(context.Background(), src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	wantItem(t, res, "cred-list-mapping Phones (CLold) -> acme.vml.voice.tel", StatusPlanned, "")
+	wantItem(t, res, "ip-acl-mapping Office (ALold) -> acme.vml.voice.tel", StatusPlanned, "")
+	wantItem(t, res, "cred-list-mapping Gone (CLgone) -> acme.vml.voice.tel", StatusFailed, "no migrated credential list")
+}
+
+// cutOffCredLists is a VoiceML that stores the credential, but whose answer to
+// the first one is err. cancel, if set, interrupts the run at that moment.
+type cutOffCredLists struct {
+	fakeSIPCredLists
+	err    error
+	cancel func()
+}
+
+func (f *cutOffCredLists) CreateCredential(ctx context.Context, listSID string, p voiceml.CreateSIPCredentialParams) (*voiceml.SIPCredential, error) {
+	if _, err := f.fakeSIPCredLists.CreateCredential(ctx, listSID, p); err != nil {
+		return nil, err
+	}
+	if f.cancel != nil {
+		f.cancel()
+	}
+	return nil, f.err
+}
+
+func TestMigrateCredentials_ReportsPasswordWhenOutcomeIsUnknown(t *testing.T) {
+	src := fakeSIPSource{creds: map[string][]twapi.ApiV2010SipCredential{"CL1": {{Username: strp("7501")}, {Username: strp("7502")}}}}
+
+	t.Run("interrupted", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		dst := &cutOffCredLists{err: context.Canceled, cancel: cancel}
+		r := newRun(src, &fakeSIPDomains{}, dst, &fakeSIPACLs{}, Options{})
+		r.ctx = ctx
+		if err := r.migrateCredentials("CL1", "Phones", "CLnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if len(dst.credentials) != 1 {
+			t.Fatalf("nothing should be sent after the interruption, got %+v", dst.credentials)
+		}
+		wantItem(t, *r.res, "credential 7501 (Phones)", StatusFailed, dst.credentials[0].Password)
+		wantItem(t, *r.res, "credential 7501 (Phones)", StatusFailed, "may have been created")
+		if it := itemOf(t, *r.res, "credential 7502 (Phones)"); it.Status != StatusFailed || it.Detail != context.Canceled.Error() {
+			t.Errorf("credential that was never sent: %+v", it)
+		}
+	})
+
+	t.Run("refused", func(t *testing.T) {
+		dst := &cutOffCredLists{err: fmt.Errorf("create: %w", &voiceml.APIError{StatusCode: 400, Message: "no"})}
+		r := newRun(src, &fakeSIPDomains{}, dst, &fakeSIPACLs{}, Options{})
+		if err := r.migrateCredentials("CL1", "Phones", "CLnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		for i, it := range r.res.Items {
+			if it.Status != StatusFailed || strings.Contains(it.Detail, dst.credentials[i].Password) || strings.Contains(it.Detail, "may have been") {
+				t.Errorf("a refused credential does not exist: %+v", it)
+			}
+		}
+	})
 }
 
 func TestMigrateSIP_SkipsExisting(t *testing.T) {
@@ -799,8 +879,7 @@ func TestMigrateCredentialLists_PropagatesCredentialsError(t *testing.T) {
 }
 
 // TestMigrateCredentials_DryRunPlanned covers migrateCredentials' own
-// DryRun-planned branch directly (unreachable via the full migrateSIP flow
-// since dry-run never creates a credential list to hang credentials off of).
+// DryRun-planned branch directly, for a list that is on VoiceML.
 func TestMigrateCredentials_DryRunPlanned(t *testing.T) {
 	src := fakeSIPSource{creds: map[string][]twapi.ApiV2010SipCredential{"CL1": {{Username: strp("7501")}}}}
 	r := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{DryRun: true})

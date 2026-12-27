@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -181,6 +182,39 @@ func TestMigrateMessagingDryRunAndErrors(t *testing.T) {
 	if _, err := migrateMessaging(context.Background(), src, &fakeMsgDest{listErr: errors.New("d")}, &fakeMsgPager{}, &fakeMsgNumbers{}, Options{}); err == nil {
 		t.Error("want dest list error")
 	}
+}
+
+func TestMigrateMessaging_SharedNames(t *testing.T) {
+	src := fakeMsgSource{
+		services: []twmsg.MessagingV1Service{
+			{Sid: strp("MG1"), FriendlyName: strp("Twin")}, {Sid: strp("MG2"), FriendlyName: strp("Twin")}, {Sid: strp("MG3"), FriendlyName: strp("Copied")},
+		},
+		phoneNumbers: map[string][]twmsg.MessagingV1PhoneNumber{
+			"MG1": {{PhoneNumber: strp("+1")}}, "MG2": {{PhoneNumber: strp("+2")}}, "MG3": {{PhoneNumber: strp("+3")}},
+		},
+	}
+	nums := &fakeMsgNumbers{nums: []voiceml.IncomingPhoneNumber{
+		{Sid: strp("PN1"), PhoneNumber: strp("+1")}, {Sid: strp("PN2"), PhoneNumber: strp("+2")}, {Sid: strp("PN3"), PhoneNumber: strp("+3")},
+	}}
+	dst := &fakeMsgDest{existing: []voiceml.MessagingService{
+		{Sid: strp("MGa"), FriendlyName: strp("Twin")}, {Sid: strp("MGb"), FriendlyName: strp("Copied")}, {Sid: strp("MGc"), FriendlyName: strp("Copied")},
+	}}
+
+	for _, dryRun := range []bool{false, true} {
+		res, err := migrateMessaging(context.Background(), src, dst, &fakeMsgPager{}, nums, Options{DryRun: dryRun})
+		if err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		want := []ItemResult{
+			{ID: "Twin", Status: StatusFailed, Detail: sharedNameDetail},
+			{ID: "Twin", Status: StatusFailed, Detail: sharedNameDetail},
+			{ID: "Copied", Status: StatusFailed, Detail: sharedOnVoiceMLDetail},
+		}
+		if !slices.Equal(res.Items, want) {
+			t.Errorf("dry run %v: items=%+v, want %+v", dryRun, res.Items, want)
+		}
+	}
+	assertNoMsgWrites(t, dst)
 }
 
 func TestMessagingName(t *testing.T) {
@@ -469,7 +503,7 @@ func TestMigrateMessaging_DryRunNewServicePool(t *testing.T) {
 		want := []ItemResult{
 			{ID: "NewSvc", Status: StatusPlanned},
 			{ID: "pool +12025550100 (NewSvc)", Status: StatusPlanned},
-			{ID: "pool +12025550102 (NewSvc)", Status: StatusFailed, Detail: "phone number +12025550102 is not present on VoiceML; migrate phone numbers first"},
+			{ID: "pool +12025550102 (NewSvc)", Status: StatusPlanned, Detail: "phone number +12025550102 has to be migrated to VoiceML first"},
 			{ID: "OldSvc", Status: StatusSkipped, Detail: "already present on VoiceML"},
 			{ID: "pool +12025550100 (OldSvc)", Status: StatusSkipped, Detail: "already in this sender pool"},
 			{ID: "pool +12025550101 (OldSvc)", Status: StatusPlanned},
@@ -510,7 +544,7 @@ func TestMigrateMessaging_DryRunNewServicePool(t *testing.T) {
 			{ID: "NewSvc", Status: StatusPlanned},
 			{ID: "pool (NewSvc)", Status: StatusFailed, Detail: "source sender pool entry has no phone_number"},
 			{ID: "pool (NewSvc)", Status: StatusFailed, Detail: "source sender pool entry has no phone_number"},
-			{ID: "pool +19999999999 (NewSvc)", Status: StatusFailed, Detail: "phone number +19999999999 is not present on VoiceML; migrate phone numbers first"},
+			{ID: "pool +19999999999 (NewSvc)", Status: StatusPlanned, Detail: "phone number +19999999999 has to be migrated to VoiceML first"},
 			{ID: "pool +12025550100 (NewSvc)", Status: StatusPlanned},
 		}
 		if len(res.Items) != len(want) {

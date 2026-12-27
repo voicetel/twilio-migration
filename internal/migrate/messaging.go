@@ -52,7 +52,8 @@ func (a messagingNumbersAdapter) All(ctx context.Context) ([]voiceml.IncomingPho
 // Messaging migrates Messaging Services: the webhook and send settings, plus
 // each service's sender pool. Idempotent by friendly name for services and by
 // the resolved IncomingPhoneNumber SID for pool entries. The sender pool is
-// synced even when the service already exists on VoiceML.
+// synced even when the service already exists on VoiceML. A service whose name
+// another has, on either side, is reported as failed and its pool left alone.
 //
 // Short codes, alpha senders, channel senders and A2P registrations do not
 // exist on VoiceML and are not migrated. Twilio's AdvancedOptOut setting is
@@ -81,6 +82,8 @@ func migrateMessaging(ctx context.Context, src messagingSource, dst messagingDes
 		return res, fmt.Errorf("list VoiceML messaging services: %w", err)
 	}
 
+	shared := sharedNames(services, func(s twmsg.MessagingV1Service) string { return deref(s.FriendlyName) })
+	sharedOnVoiceML := sharedNames(existing, func(s voiceml.MessagingService) string { return deref(s.FriendlyName) })
 	sidByName := make(map[string]string, len(existing))
 	present := make(map[string]bool, len(existing))
 	for _, s := range existing {
@@ -116,6 +119,15 @@ func migrateMessaging(ctx context.Context, src messagingSource, dst messagingDes
 		case name == "":
 			item.Status = StatusFailed
 			item.Detail = "source messaging service has no friendly_name"
+		case shared[name] || sharedOnVoiceML[name]:
+			// Its senders could end up in the other service's pool.
+			item.Status = StatusFailed
+			item.Detail = sharedOnVoiceMLDetail
+			if shared[name] {
+				item.Detail = sharedNameDetail
+			}
+			res.Items = append(res.Items, item)
+			continue
 		case present[name]:
 			item.Status = StatusSkipped
 			item.Detail = "already present on VoiceML"
@@ -204,6 +216,10 @@ func migrateMessagingPool(ctx context.Context, dst messagingDest, pager messagin
 		switch {
 		case e164 == "":
 			res.Items = append(res.Items, ItemResult{ID: "pool (" + serviceName + ")", Status: StatusFailed, Detail: "source sender pool entry has no phone_number"})
+			continue
+		case pnSID == "" && opts.DryRun:
+			// A full run migrates the numbers before the pools.
+			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned, Detail: "phone number " + e164 + " has to be migrated to VoiceML first"})
 			continue
 		case pnSID == "":
 			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: "phone number " + e164 + " is not present on VoiceML; migrate phone numbers first"})
