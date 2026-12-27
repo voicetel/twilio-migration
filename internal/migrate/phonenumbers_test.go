@@ -83,8 +83,8 @@ func TestMigratePhoneNumbers_DryRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if got := res.Count(StatusPlanned); got != 1 {
-		t.Errorf("planned=%d want 1", got)
+	if want := (ItemResult{"+12025550100", StatusPlanned, portingNote}); len(res.Items) != 1 || res.Items[0] != want {
+		t.Errorf("items=%+v want %+v", res.Items, want)
 	}
 	if len(dst.created) != 0 {
 		t.Errorf("dry run must not create: %+v", dst.created)
@@ -319,6 +319,9 @@ func TestMigratePhoneNumbers_UnresolvedBindingIsNotCreated(t *testing.T) {
 				}
 				if res.Items[0].Status != wantStatus {
 					t.Errorf("dry run %v: status=%s want %s", dryRun, res.Items[0].Status, wantStatus)
+				}
+				if planned := wantStatus == StatusPlanned; strings.Contains(res.Items[0].Detail, portingNote) != planned {
+					t.Errorf("dry run %v: detail=%q, porting note wanted: %v", dryRun, res.Items[0].Detail, planned)
 				}
 				for _, want := range tc.want {
 					if !strings.Contains(res.Items[0].Detail, want) {
