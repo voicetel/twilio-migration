@@ -295,3 +295,33 @@ func TestAllSourceIPLists_BadNextPage(t *testing.T) {
 		t.Error("expected bad record next page error")
 	}
 }
+
+// Two records of one address are told apart by their prefix length.
+func TestMigrateSourceIPMappings_PrefixLengthTellsRecordsApart(t *testing.T) {
+	src := sampleMappingSource()
+	src.records = []twvoice.VoiceV1IpRecord{{Sid: strp("ILold"), IpAddress: strp("203.0.113.0"), CidrPrefixLength: 24}}
+	host := voiceml.VoiceV1IpRecord{Sid: strp("ILhost"), IpAddress: strp("203.0.113.0"), CidrPrefixLength: 32}
+	network := voiceml.VoiceV1IpRecord{Sid: strp("ILnetwork"), IpAddress: strp("203.0.113.0"), CidrPrefixLength: 24}
+	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}}
+
+	dst := &fakeSourceIPMappingDest{existingRecords: []voiceml.VoiceV1IpRecord{network, host}}
+	res, err := migrateSourceIPMappings(context.Background(), src, sampleDomainSource(), dst, domainDst, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if len(dst.created) != 1 || dst.created[0].IpRecordSid != "ILnetwork" {
+		t.Errorf("created=%+v, want the /24 record", dst.created)
+	}
+	if want := "ip-record 203.0.113.0/24 -> domain acme.sip.twilio.com"; res.Items[0].ID != want {
+		t.Errorf("ID=%q want %q", res.Items[0].ID, want)
+	}
+
+	dst = &fakeSourceIPMappingDest{existingRecords: []voiceml.VoiceV1IpRecord{host}}
+	res, err = migrateSourceIPMappings(context.Background(), src, sampleDomainSource(), dst, domainDst, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusFailed) != 1 || len(dst.created) != 0 {
+		t.Errorf("bound to the /32 record: %+v / %+v", res.Items, dst.created)
+	}
+}
