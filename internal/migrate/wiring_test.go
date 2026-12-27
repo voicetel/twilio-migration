@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -83,21 +84,22 @@ func TestMigratorsMigrate_EmptySource(t *testing.T) {
 	clients, cleanup := newWiringTestClients(t)
 	defer cleanup()
 
-	for _, m := range Default() {
+	// Settings that every account has are reported even when it holds nothing.
+	wantItems := map[string]int{
+		"conversations":       2, // the Configuration and its Webhooks
+		"dialing-permissions": 1, // the inheritance setting
+	}
+	for _, m := range slices.Concat(Default(), OptIn()) {
 		t.Run(m.Name(), func(t *testing.T) {
 			res, err := m.Migrate(context.Background(), clients, Options{})
 			if err != nil {
 				t.Fatalf("%s.Migrate: %v", m.Name(), err)
 			}
-			// conversations always syncs the account-level Configuration/
-			// ConfigurationWebhook singletons — there is no "empty source"
-			// concept for those two, unlike every list-based resource here.
-			wantItems := 0
-			if m.Name() == "conversations" {
-				wantItems = 2
+			if want := wantItems[m.Name()]; len(res.Items) != want {
+				t.Errorf("%s: expected %d item(s) against an empty source, got %+v", m.Name(), want, res.Items)
 			}
-			if len(res.Items) != wantItems {
-				t.Errorf("%s: expected %d item(s) against an empty source, got %+v", m.Name(), wantItems, res.Items)
+			if res.HasFailures() {
+				t.Errorf("%s: failures against an empty source: %+v", m.Name(), res.Items)
 			}
 		})
 	}

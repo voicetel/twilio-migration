@@ -9,7 +9,10 @@
 // are activity logs, not importable configuration.
 package migrate
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 // Options controls a migration run.
 type Options struct {
@@ -71,55 +74,68 @@ type Migrator interface {
 	Migrate(ctx context.Context, c *Clients, opts Options) (Result, error)
 }
 
-// Default returns the built-in migrators in a sensible run order.
+// Default returns the migrators of a run that names none, in dependency order:
+// a migrator that re-points references runs after those that migrate what they
+// refer to.
 func Default() []Migrator {
 	return []Migrator{
-		// PhoneNumbers re-points at Applications' already-migrated SIDs; must
-		// run after it.
 		Applications{},
+		// Bound to Applications.
 		PhoneNumbers{},
+		// Emergency caller IDs are PhoneNumbers.
 		SIP{},
+		// Sender pools hold PhoneNumbers.
 		Messaging{},
 		Queues{},
-		// IPRecords produces SIDs SourceIPMappings needs; run it early.
 		IPRecords{},
-		// ConnectionPolicies produces SIDs ByocTrunks needs; run it first.
 		ConnectionPolicies{},
-		// ByocTrunks re-points at ConnectionPolicies' and SIP's already-
-		// migrated SIDs; must run after both.
+		// Refer to ConnectionPolicies and SIP domains.
 		ByocTrunks{},
-		// SourceIPMappings re-points at IPRecords' and SIP's already-migrated
-		// SIDs; must run after both.
+		// Bind IPRecords to SIP domains.
 		SourceIPMappings{},
-		// Conversations is self-contained (no cross-refs into other
-		// migrators' resources); order relative to them doesn't matter.
+		// Set on PhoneNumbers and SIP domains.
+		InboundRegions{},
+		DialingPermissions{},
+		RecordingConfigurations{},
+		// Refer to Messaging services.
 		Conversations{},
-		// Assistants is self-contained (no cross-refs into other migrators'
-		// resources); order relative to them doesn't matter.
+		// Fills the Services that Conversations creates.
+		ConversationServices{},
 		Assistants{},
 	}
 }
 
-// Select returns the migrators whose names appear in only. When only is empty
-// it returns all of them. Unknown names are returned so the caller can warn.
-func Select(all []Migrator, only []string) (selected []Migrator, unknown []string) {
+// OptIn returns the migrators that run only when they are named, because they
+// do more than copy configuration: APIKeys issues new credentials.
+func OptIn() []Migrator {
+	return []Migrator{APIKeys{}}
+}
+
+// Select returns the migrators to run. Without names these are the defaults;
+// otherwise the named ones among defaults and optIn, each once and in that
+// order whatever the order of the names, since later ones depend on earlier
+// ones. Names that match nothing are returned as unknown.
+func Select(defaults, optIn []Migrator, only []string) (selected []Migrator, unknown []string) {
 	if len(only) == 0 {
-		return all, nil
+		return defaults, nil
 	}
 
-	byName := make(map[string]Migrator, len(all))
-	for _, m := range all {
-		byName[m.Name()] = m
-	}
-
+	wanted := make(map[string]bool, len(only))
 	for _, name := range only {
-		if m, ok := byName[name]; ok {
+		wanted[name] = true
+	}
+	known := make(map[string]bool)
+	for _, m := range slices.Concat(defaults, optIn) {
+		known[m.Name()] = true
+		if wanted[m.Name()] {
 			selected = append(selected, m)
-		} else {
+		}
+	}
+	for _, name := range only {
+		if !known[name] {
 			unknown = append(unknown, name)
 		}
 	}
-
 	return selected, unknown
 }
 

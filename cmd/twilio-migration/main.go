@@ -1,7 +1,8 @@
 // Command twilio-migration copies account configuration from a Twilio account
-// to a VoiceML account: phone numbers, TwiML applications, and (planned) SIP
-// trunking and messaging config. It reads from Twilio with the official
-// twilio-go SDK and writes to VoiceML with the official voiceml-go-sdk.
+// to a VoiceML account: phone numbers, TwiML applications, SIP trunking,
+// messaging, conversations and more (--coverage prints the full list). It reads
+// from Twilio with the official twilio-go SDK and writes to VoiceML with the
+// official voiceml-go-sdk.
 //
 // Credentials are read from the environment (TWILIO_ACCOUNT_SID,
 // TWILIO_AUTH_TOKEN, VOICEML_ACCOUNT_SID, VOICEML_AUTH_TOKEN) or prompted for
@@ -16,6 +17,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -37,9 +39,10 @@ func main() {
 
 func run() error {
 	var (
-		dryRun       = flag.Bool("dry-run", false, "preview what would be migrated without writing to VoiceML")
-		baseURL      = flag.String("voiceml-base-url", "", "override the VoiceML API base URL (default https://voiceml.voicetel.com)")
-		only         = flag.String("only", "", "comma-separated migrator names to run (default: all). Available: "+strings.Join(migratorNames(), ", "))
+		dryRun  = flag.Bool("dry-run", false, "preview what would be migrated without writing to VoiceML")
+		baseURL = flag.String("voiceml-base-url", "", "override the VoiceML API base URL (default https://voiceml.voicetel.com)")
+		only    = flag.String("only", "", "comma-separated migrator names to run, in dependency order whatever order they are given in. Default: "+
+			strings.Join(names(migrate.Default()), ", ")+". Only when named: "+strings.Join(names(migrate.OptIn()), ", "))
 		assumeYes    = flag.Bool("yes", false, "skip the confirmation prompt before writing")
 		showVersion  = flag.Bool("version", false, "print the version (matches the VoiceML OpenAPI/SDK version) and exit")
 		showCoverage = flag.Bool("coverage", false, "print the resource coverage matrix (what is migrated / unmigratable / planned) and exit")
@@ -63,19 +66,16 @@ func run() error {
 		Only:           splitCSV(*only),
 	}
 
+	selected, unknown := migrate.Select(migrate.Default(), migrate.OptIn(), base.Only)
+	if len(unknown) > 0 {
+		return fmt.Errorf("unknown name(s) in --only: %s (available: %s)", strings.Join(unknown, ", "),
+			strings.Join(names(slices.Concat(migrate.Default(), migrate.OptIn())), ", "))
+	}
+
 	prompter := newTerminalPrompter()
 	cfg, err := config.Load(base, os.Getenv, prompter)
 	if err != nil {
 		return err
-	}
-
-	all := migrate.Default()
-	selected, unknown := migrate.Select(all, cfg.Only)
-	for _, name := range unknown {
-		fmt.Fprintf(os.Stderr, "warning: unknown migrator %q (ignored)\n", name)
-	}
-	if len(selected) == 0 {
-		return fmt.Errorf("no migrators selected")
 	}
 
 	fmt.Printf("Source (Twilio):      %s\n", cfg.TwilioAccountSid)
@@ -135,7 +135,7 @@ func nothingToDo(detail string) bool {
 // report prints one resource's summary and returns its failure count.
 func report(w io.Writer, r migrate.Result) int {
 	failed := r.Count(migrate.StatusFailed)
-	_, _ = fmt.Fprintf(w, "  %-16s created=%d skipped=%d planned=%d failed=%d\n",
+	_, _ = fmt.Fprintf(w, "  %-24s created=%d skipped=%d planned=%d failed=%d\n",
 		r.Resource,
 		r.Count(migrate.StatusCreated),
 		r.Count(migrate.StatusSkipped),
@@ -169,16 +169,14 @@ func printCoverage(w *os.File) {
 			if e.Status != status {
 				continue
 			}
-			if e.Reason != "" {
-				_, _ = fmt.Fprintf(w, "  %-22s %s\n", e.Resource, e.Reason)
+			if text := e.Reason + e.Note; text != "" {
+				_, _ = fmt.Fprintf(w, "  %-31s %s\n", e.Resource, text)
 			} else {
 				_, _ = fmt.Fprintf(w, "  %s\n", e.Resource)
 			}
 		}
 	}
 }
-
-func migratorNames() []string { return names(migrate.Default()) }
 
 func names(ms []migrate.Migrator) []string {
 	out := make([]string, 0, len(ms))
