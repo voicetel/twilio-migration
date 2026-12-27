@@ -60,12 +60,12 @@ func migrateSourceIPMappings(ctx context.Context, src sourceIPMappingSource, dom
 		return res, err
 	}
 
-	existing, err := dst.ListSourceIpMappings(ctx, voiceml.V1PageParams{})
+	existing, err := allSourceIPMappings(ctx, dst)
 	if err != nil {
 		return res, fmt.Errorf("list VoiceML source IP mappings: %w", err)
 	}
-	have := make(map[string]bool, len(existing.SourceIpMappings))
-	for _, m := range existing.SourceIpMappings {
+	have := make(map[string]bool, len(existing))
+	for _, m := range existing {
 		have[deref(m.IpRecordSid)+"|"+deref(m.SipDomainSid)] = true
 	}
 
@@ -127,13 +127,13 @@ func sourceIPRecordBridge(ctx context.Context, src sourceIPMappingSource, dst so
 	if err != nil {
 		return nil, nil, fmt.Errorf("list Twilio IP records: %w", err)
 	}
-	voicemlRecords, err := dst.ListIpRecords(ctx, voiceml.V1PageParams{})
+	voicemlRecords, err := allIPRecords(ctx, dst)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list VoiceML IP records: %w", err)
 	}
 
-	newSIDByAddr := make(map[string]string, len(voicemlRecords.IpRecords))
-	for _, r := range voicemlRecords.IpRecords {
+	newSIDByAddr := make(map[string]string, len(voicemlRecords))
+	for _, r := range voicemlRecords {
 		newSIDByAddr[deref(r.IpAddress)] = deref(r.Sid)
 	}
 
@@ -158,14 +158,14 @@ func sourceDomainBridge(ctx context.Context, src byocDomainSource, dst byocDomai
 	if err != nil {
 		return nil, nil, fmt.Errorf("list Twilio SIP domains: %w", err)
 	}
-	voicemlDomains, err := dst.List(ctx, voiceml.ListSIPParams{})
+	voicemlDomains, err := allByocDomains(ctx, dst, voiceml.ListSIPParams{})
 	if err != nil {
 		return nil, nil, fmt.Errorf("list VoiceML SIP domains: %w", err)
 	}
 
-	newSIDByName := make(map[string]string, len(voicemlDomains.Domains))
-	for _, d := range voicemlDomains.Domains {
-		newSIDByName[voiceml.StringValue(d.DomainName)] = voiceml.StringValue(d.Sid)
+	newSIDByName := make(map[string]string, len(voicemlDomains))
+	for _, d := range voicemlDomains {
+		newSIDByName[voiceMLDomainName(deref(d.DomainName))] = deref(d.Sid)
 	}
 
 	newSIDByOldSID = make(map[string]string, len(twilioDomains))
@@ -174,9 +174,33 @@ func sourceDomainBridge(ctx context.Context, src byocDomainSource, dst byocDomai
 		oldSID := deref(d.Sid)
 		name := deref(d.DomainName)
 		labelByOldSID[oldSID] = name
-		if newSID, ok := newSIDByName[name]; ok {
+		if newSID, ok := newSIDByName[voiceMLDomainName(name)]; ok {
 			newSIDByOldSID[oldSID] = newSID
 		}
 	}
 	return newSIDByOldSID, labelByOldSID, nil
+}
+
+func allSourceIPMappings(ctx context.Context, dst sourceIPMappingDest) ([]voiceml.VoiceV1SourceIpMapping, error) {
+	return listVoiceV1Pages(
+		func(params voiceml.V1PageParams) (*voiceml.VoiceV1SourceIpMappingList, error) {
+			return dst.ListSourceIpMappings(ctx, params)
+		},
+		func(page *voiceml.VoiceV1SourceIpMappingList) voiceml.VoiceV1Meta { return page.Meta },
+		func(page *voiceml.VoiceV1SourceIpMappingList) []voiceml.VoiceV1SourceIpMapping {
+			return page.SourceIpMappings
+		},
+	)
+}
+
+func allIPRecords(ctx context.Context, dst sourceIPMappingDest) ([]voiceml.VoiceV1IpRecord, error) {
+	return listVoiceV1Pages(
+		func(params voiceml.V1PageParams) (*voiceml.VoiceV1IpRecordList, error) {
+			return dst.ListIpRecords(ctx, params)
+		},
+		func(page *voiceml.VoiceV1IpRecordList) voiceml.VoiceV1Meta { return page.Meta },
+		func(page *voiceml.VoiceV1IpRecordList) []voiceml.VoiceV1IpRecord {
+			return page.IpRecords
+		},
+	)
 }
