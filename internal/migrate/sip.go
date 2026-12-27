@@ -411,7 +411,12 @@ func (r *sipRun) migrateDomains() error {
 			params, note := sipDomainParams(d, newName, callers)
 			created, cErr := r.domains.Create(r.ctx, params)
 			if cErr != nil {
-				r.add(id, StatusFailed, cErr.Error())
+				detail := cErr.Error()
+				var apiErr *voiceml.APIError
+				if errors.As(cErr, &apiErr) && apiErr.Code == 21232 {
+					detail += " — domain label is already taken on VoiceML outside this account (or reserved); choose another label"
+				}
+				r.add(id, StatusFailed, detail)
 				continue
 			}
 			r.domainBySID[newName] = deref(created.Sid)
@@ -476,7 +481,9 @@ func (r *sipRun) emergencyCallerSIDMap() (map[string]string, error) {
 
 // migrateMappings re-creates each domain's credential-list and IP-ACL mappings,
 // re-pointing them at the VoiceML lists matched or created for the source lists
-// (bridged by source list SID).
+// (bridged by source list SID). On a live run, source mappings whose destination
+// domain has no SID (create failed or returned none) are reported StatusSkipped
+// with the domain as the reason instead of being silently omitted.
 func (r *sipRun) migrateMappings() error {
 	domains, err := r.src.ListSipDomain(&twapi.ListSipDomainParams{})
 	if err != nil {
@@ -487,8 +494,10 @@ func (r *sipRun) migrateMappings() error {
 		domainName := deref(d.DomainName)
 		newDomainName := voiceMLDomainName(domainName)
 		newDomainSID, ok := r.domainBySID[newDomainName]
-		if !ok {
-			// Domain wasn't created; nothing to attach mappings to.
+		if domainName == "" || !ok && r.opts.DryRun {
+			// A nameless source domain was already reported failed in
+			// migrateDomains; dry-run only plans mappings for domains matched
+			// or planned on VoiceML.
 			continue
 		}
 
@@ -567,6 +576,11 @@ func (r *sipRun) migrateCredListMappings(twilioDomainSid, domainName, newDomainS
 		id := "cred-list-mapping " + mappingLabel(ref.name, ref.oldSID) + " -> " + domainName
 		newListSID, ok := r.credListSIDByOldSID[ref.oldSID]
 		switch {
+		case newDomainSID == "" && !r.opts.DryRun:
+			// Root cause first: with no destination domain no mapping can be
+			// attached, so report each source mapping skipped rather than failing
+			// on an unmigrated list or silently dropping it.
+			r.add(id, StatusSkipped, "domain "+domainName+" is not present on VoiceML, so this mapping was not attached")
 		case !ok || newListSID == "" && !r.opts.DryRun:
 			r.add(id, StatusFailed, fmt.Sprintf("no migrated credential list for source SID %s (friendly name %q)", ref.oldSID, ref.name))
 		case mapped[newListSID]:
@@ -613,6 +627,8 @@ func (r *sipRun) migrateRegistrationsMappings(twilioDomainSid, domainName, newDo
 		id := "registration-mapping " + mappingLabel(ref.name, ref.oldSID) + " -> " + domainName
 		newListSID, ok := r.credListSIDByOldSID[ref.oldSID]
 		switch {
+		case newDomainSID == "" && !r.opts.DryRun:
+			r.add(id, StatusSkipped, "domain "+domainName+" is not present on VoiceML, so this mapping was not attached")
 		case !ok || newListSID == "" && !r.opts.DryRun:
 			r.add(id, StatusFailed, fmt.Sprintf("no migrated credential list for source SID %s (friendly name %q)", ref.oldSID, ref.name))
 		case mapped[newListSID]:
@@ -666,6 +682,8 @@ func (r *sipRun) migrateACLMappings(twilioDomainSid, domainName, newDomainSID st
 		id := "ip-acl-mapping " + mappingLabel(ref.name, ref.oldSID) + " -> " + domainName
 		newACLSID, ok := r.aclSIDByOldSID[ref.oldSID]
 		switch {
+		case newDomainSID == "" && !r.opts.DryRun:
+			r.add(id, StatusSkipped, "domain "+domainName+" is not present on VoiceML, so this mapping was not attached")
 		case !ok || newACLSID == "" && !r.opts.DryRun:
 			r.add(id, StatusFailed, fmt.Sprintf("no migrated IP ACL for source SID %s (friendly name %q)", ref.oldSID, ref.name))
 		case mapped[newACLSID]:
@@ -790,7 +808,7 @@ func allSIPIPAddresses(ctx context.Context, dst sipACLsDest, aclSID string, para
 
 func collectSIPCredMappings(ctx context.Context, dst sipDomainsDest, pager sipPager, domainSID string) ([]voiceml.SIPDomainMapping, error) {
 	if domainSID == "" {
-		return nil, nil // only planned, so it holds nothing yet
+		return nil, nil // only planned or not created on VoiceML, so nothing to list
 	}
 	page, err := dst.ListCredentialListMappings(ctx, domainSID, voiceml.ListPageParams{})
 	if err != nil {
@@ -813,7 +831,7 @@ func collectSIPCredMappings(ctx context.Context, dst sipDomainsDest, pager sipPa
 
 func collectSIPACLMappings(ctx context.Context, dst sipDomainsDest, pager sipPager, domainSID string) ([]voiceml.SIPDomainMapping, error) {
 	if domainSID == "" {
-		return nil, nil // only planned, so it holds nothing yet
+		return nil, nil // only planned or not created on VoiceML, so nothing to list
 	}
 	page, err := dst.ListIpAccessControlListMappings(ctx, domainSID, voiceml.ListPageParams{})
 	if err != nil {
@@ -836,7 +854,7 @@ func collectSIPACLMappings(ctx context.Context, dst sipDomainsDest, pager sipPag
 
 func collectSIPRegistrationMappings(ctx context.Context, dst sipDomainsDest, pager sipPager, domainSID string) ([]voiceml.SIPAuthDomainMapping, error) {
 	if domainSID == "" {
-		return nil, nil // only planned, so it holds nothing yet
+		return nil, nil // only planned or not created on VoiceML, so nothing to list
 	}
 	page, err := dst.ListAuthRegistrationsCredentialListMappings(ctx, domainSID, voiceml.ListPageParams{})
 	if err != nil {
