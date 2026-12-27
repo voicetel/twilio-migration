@@ -24,7 +24,7 @@ Twilio Bulk Export's domain and are not importable configuration.
 - Go: 1.26+
 - Version policy: the tool version (`internal/version.Version`) tracks the
   VoiceML OpenAPI/SDK version; a test fails the build if it drifts from the
-  linked `voiceml-go-sdk` `Version`. Currently **0.9.5**.
+  linked `voiceml-go-sdk` `Version`. Currently **0.9.22**.
 
 ## Architecture
 
@@ -39,48 +39,74 @@ Twilio ──(twilio-go: read)──▶ migrate.Migrator ──(voiceml-go-sdk: 
 - `cmd/twilio-migration` — CLI (`--dry-run`, `--only`, `--coverage`,
   `--version`, `--yes`, `--voiceml-base-url`).
 
-`internal/migrate/clients.go` holds `Clients{ Twilio *twapi.ApiService,
-TwilioMessaging *twmsg.ApiService, TwilioVoice *twvoice.ApiService,
-TwilioConversations *twconv.ApiService, TwilioAssistants *twasst.ApiService,
-VoiceML *voiceml.Client }`. Add new source sub-clients here if a resource
-lives in yet another twilio-go package.
+`internal/migrate/clients.go` holds `Clients`: one source sub-client per
+twilio-go package (2010 API, Messaging v1, Voice v1 and v2, Conversations v1,
+Routes v2), the in-repo Assistants reader, and the VoiceML client. Add new source
+sub-clients there, and to `newWiringTestClients` in `wiring_test.go`, if a
+resource lives in yet another twilio-go package.
 
 ## Current status (implemented ✅)
 
-| Migrator name | File | Notes |
-|---|---|---|
-| `phone-numbers` | `phonenumbers.go` | idempotent by number; re-points application bindings by friendly name, so runs after `applications` |
-| `applications` | `applications.go` | idempotent by friendly name |
-| `sip-trunking` | `sip.go` | domains, cred lists (+ credentials), IP ACLs (+ IPs), domain↔list/ACL mappings; mappings re-pointed by friendly name |
-| `messaging` | `messaging.go` | Messaging Services (messaging/v1 sub-client) |
-| `queues` | `queues.go` | idempotent by friendly name |
-| `ip-records` | `iprecords.go` | Voice v1, idempotent by IP address; produces SIDs `source-ip-mappings` will need |
-| `connection-policies` | `connectionpolicies.go` | Voice v1, policies idempotent by friendly name, nested Targets idempotent by SIP URI; produces SIDs `byoc-trunks` will need |
-| `byoc-trunks` | `byoctrunks.go` | Voice v1, idempotent by friendly name; re-points `ConnectionPolicySid`/`FromDomainSid` at already-migrated VoiceML SIDs (bridged via friendly name / domain name); runs after `connection-policies` and `sip-trunking` |
-| `source-ip-mappings` | `sourceipmappings.go` | Voice v1, idempotent by the resolved (IP record, SIP domain) pair; re-points `IpRecordSid`/`SipDomainSid` (bridged via IP address / domain name); runs after `ip-records` and `sip-trunking` |
-| `conversations` | `conversations.go` | Conversations v1 CONFIGURATION only: Services (records), default-scope Roles/Users/Conversations(+Participants+Messages+scoped Webhooks)/Config Addresses, account Configuration/ConfigurationWebhook singletons. Deliberately excludes: each Service's own nested Roles/Users/Conversations (default-scope only, owner decision); Credentials (Twilio never returns the push-notification secret material to copy); MessagingServiceSid cross-refs (left unset, optional field) |
-| `assistants` | `assistants.go` | Assistants v1 CONFIGURATION only: Assistants, standalone Tools/Knowledge (idempotent by name) + their per-assistant attachments. Deliberately excludes: SegmentCredential (Twilio never returns the analytics API key/write key to copy); Policies (voiceml-go-sdk has no write endpoint — list-only); Sessions/Messages/Feedback (the only write endpoint, SendMessage, is a live LLM-execution call, not a data-import endpoint — technically impossible to migrate, not a scope choice) |
-| coverage gate | `coverage.go`, `coverage_test.go` | `Inventory()` = authoritative status list; test fails on drift |
+In run order. The README's table says what each one copies; each type's comment
+lists the fields and what is left out, with the reason.
+
+| Migrator name | File | Matched by | Notes |
+|---|---|---|---|
+| `applications` | `applications.go` | friendly name | also provides `applicationBindings`, which `phone-numbers` re-points bindings with |
+| `phone-numbers` | `phonenumbers.go` | number | home of `deref` and `nonEmpty` |
+| `sip-trunking` | `sip.go`, `domainname.go`, `password.go` | domain name, list name, username, IP address | `voiceMLDomainName` translates domain names; lists and mappings are bridged by the list's SID, which is also the mapping's SID on both platforms |
+| `messaging` | `messaging.go` | friendly name; pool entries by number | the pool of a service that exists is completed too |
+| `queues` | `queues.go` | friendly name | |
+| `ip-records` | `iprecords.go` | IP address | home of `listAllVoiceV1`, which reads all pages of a Voice v1 list |
+| `connection-policies` | `connectionpolicies.go` | friendly name; targets by SIP URI | |
+| `byoc-trunks` | `byoctrunks.go` | friendly name | sets each SIP domain's `ByocTrunkSid` afterwards, since domains are created before trunks; home of `bridgedSID` |
+| `source-ip-mappings` | `sourceipmappings.go` | IP record and domain | |
+| `inbound-regions` | `inboundregions.go` | number, domain name | updates only; a 404 from Routes v2 means the default region |
+| `dialing-permissions` | `dialingpermissions.go` | country code | one bulk update with the countries that differ |
+| `recording-configurations` | `recordingconfigs.go` | unique name | reads Twilio with its own response type, because twilio-go's leaves out `id` and `unique_name` |
+| `conversations` | `conversations.go` | unique or friendly name, identity, address | the unscoped API is a view of the account's default Service, so the Configuration is applied before roles, users and conversations |
+| `conversation-services` | `conversations_services.go` | as `conversations` | runs the steps of `conversations` on each Service through adapters |
+| `assistants` | `assistants.go`, `assistants_source.go` | name | see "The Assistants reader" |
+| `api-keys` | `apikeys.go` | friendly name and count | in `OptIn()`, not in `Default()` |
+
+The coverage gate is `coverage.go` with `coverage_test.go`: `Inventory()` is the
+authoritative status list, and the test fails when it and the registered
+migrators disagree.
 
 - All four packages (`cmd/twilio-migration`, `internal/config`,
   `internal/migrate`, `internal/version`) are at literal 100% statement
   coverage (`go test -race -covermode=atomic`), including the `Migrate()` /
   `NewClients` SDK-wiring adapters — via local httptest/fake-transport doubles
   (`wiring_test.go`, `clients_test.go`) and two test-only seams in
-  `clients.go` (`SetTestTwilioTransport`, `SetTestVoiceMLClientFactory`). No
-  coverage exceptions remain; the quality gate's ratchet target is 100%.
+  `clients.go` (`SetTestTwilioTransport`, `SetTestVoiceMLClientFactory`). There
+  are no coverage exceptions; `make quality` fails below 100%.
 - CI green: gosec, govulncheck, CodeQL, dependency-submission; Dependabot on.
 
 Run `twilio-migration --coverage` to see the live status of every resource.
 
+### The Assistants reader
+
+twilio-go removed `rest/assistants/v1` in v1.31.0, so `assistants_source.go`
+reads that API directly through Twilio's HTTP client. It decodes only the fields
+that the migrator uses and follows `meta.next_page_url`. Twilio has withdrawn the
+product: `assistants.twilio.com` redirects to the website, which the reader
+reports as `errAssistantsNotServed` and the migrator as one skipped item.
+
+### Messages and SMS
+
+VoiceML sends an SMS for every message created in a conversation that has a
+participant with a phone address. No request parameter turns that off.
+`conversations.go` therefore reads VoiceML's participants again right before it
+copies messages, and copies none if any participant on either side has a messaging
+binding. Keep it that way, and never test a change to it against an account with
+real people's numbers.
+
 ## Extending the tool
 
-There is no open roadmap right now — `internal/migrate.Inventory()`'s
-`[roadmap]` section is empty. If a future voiceml-go-sdk/twilio-go release
-adds a write endpoint for one of the currently `CovUnmigratable` rows
-(`outgoing-caller-ids`, `sip-inbound-region`, `dialing-permissions`), or a new
-Twilio product gains VoiceML parity, add a migrator following the pattern
-below.
+The `[roadmap]` section of `twilio-migration --coverage` is empty. If a later
+voiceml-go-sdk or twilio-go release adds a way to write one of the resources
+listed as unmigratable, or a new Twilio product gains VoiceML parity, add a
+migrator following the pattern below.
 
 ---
 
@@ -103,19 +129,19 @@ type xDest interface {
 type X struct{}
 func (X) Name() string { return "x-name" }
 func (X) Migrate(ctx context.Context, c *Clients, opts Options) (Result, error) {
-    return migrateX(ctx, c.Twilio /*or c.VoiceV1 etc*/, c.VoiceML.SomeService, opts)
+    return migrateX(ctx, c.Twilio /*or c.TwilioVoice etc*/, c.VoiceML.SomeService, opts)
 }
 
 func migrateX(ctx context.Context, src xSource, dst xDest, opts Options) (Result, error) {
     res := Result{Resource: "x-name"}
     items, err := src.ListX(&twapi.ListXParams{})
     if err != nil { return res, fmt.Errorf("list Twilio x: %w", err) }
-    existing, err := dst.List(ctx, voiceml.ListPageParams{})
+    existing, err := allX(ctx, dst) // EVERY page, see the rules below
     if err != nil { return res, fmt.Errorf("list VoiceML x: %w", err) }
     have := map[string]bool{}
-    for _, e := range existing.Items { have[e.Key] = true }
+    for _, e := range existing { have[deref(e.Key)] = true }
     for _, it := range items {
-        key := deref(it.Key)               // twilio-go fields are *string — use deref()
+        key := deref(it.Key)               // SDK fields are *string — use deref()
         r := ItemResult{ID: key}
         switch {
         case key == "":        r.Status, r.Detail = StatusFailed, "no key"
@@ -134,21 +160,22 @@ func migrateX(ctx context.Context, src xSource, dst xDest, opts Options) (Result
 
 Then:
 1. Register `X{}` in `migrate.Default()` (`migrate.go`) **in dependency order**.
-2. Flip the resource's row in `Inventory()` (`coverage.go`) from `CovRoadmap`
-   to `CovMigrated` and drop its `Reason`. The coverage test enforces this.
+   `--only` keeps that order too. If it does more than copy configuration, put it
+   in `OptIn()`.
+2. Add a `CovMigrated` row to `Inventory()` (`coverage.go`), or change the
+   resource's row and drop its `Reason`. The coverage test enforces this.
 3. Add table-driven tests against fakes (`x_test.go`): create / skip-existing /
    dry-run / create-error / list-errors. See `queues_test.go` or
    `iprecords_test.go`.
 4. Wire `Migrate()` into `internal/migrate/wiring_test.go`'s
    `newWiringTestClients` if it needs a new `*Clients` field (see
-   `TwilioVoice`) — the quality gate's ratchet target is literal 100%
-   coverage, no exceptions, so a missing wire-up there will panic on a nil
+   `TwilioVoice`) — the quality gate requires 100% coverage, and a missing wire-up there will panic on a nil
    sub-client rather than just under-cover.
 
 ### Non-negotiable rules
 
 - **Never copy or store secrets.** Twilio does not expose SIP credential
-  passwords, Conversations push-notification Credentials
+  passwords, API key secrets, Conversations push-notification Credentials
   (Certificate/PrivateKey/ApiKey/Secret), or Assistants' SegmentCredential
   (analytics API key/write key) — the read side never returns them. For SIP,
   generate a new one with `generatePassword()` (`password.go`) and REPORT it
@@ -157,15 +184,28 @@ Then:
   there's no way to mint a valid substitute (they're issued by Apple/Google/
   Segment, not this tool) — exclude the sub-resource entirely and document
   why, like `conversations.go` / `assistants.go` do.
-- **twilio-go list-item SIDs and most fields are `*string`** — always `deref()`.
+- **Fields of both SDKs are mostly `*string`** — always `deref()`. Twilio reports
+  an unset value as an empty string: leave it out of the request with
+  `nonEmpty()`.
 - **Idempotency**: list the destination first, skip by a stable natural key
   (number / friendly name / IP / domain name), never by SID.
+- **Read every destination page** before deciding what exists, or a second run
+  duplicates whatever is on page two. Use the SDK's `Iterate(...).All()` where
+  there is one. Otherwise use `completeList` (`pages.go`) or `listAllVoiceV1`
+  (`iprecords.go`).
+- **Shared names**: friendly names need not be unique. Use `sharedNames`
+  (`assistants.go`) on both sides, and fail the item when nothing else tells two
+  of them apart. A wrong guess sends someone's calls to the wrong place.
 - **Cross-migrator SID remap**: a resource that references another must re-point
   the reference at the **new** VoiceML SID. The Twilio side gives the OLD SID;
   resolve it to a natural key on the Twilio side, then look up the NEW VoiceML
-  SID by that key via the destination `List`. `sip.go`
-  (`credListByName` / `aclByName` / `domainBySID`) is the worked example.
-- **Dry-run must not write.** Every create path checks `opts.DryRun`.
+  SID by that key via the destination `List`. `byoctrunks.go` is the worked
+  example.
+- **A reference that does not resolve fails the item.** Do not create it without
+  the reference: later runs skip it as present, so it would stay wrong.
+- **Dry-run must not write.** Every create path checks `opts.DryRun`. It plans
+  what waits only for an earlier migrator, including the children of what it
+  plans, and fails what a real run would fail for good.
 - Run migrators that produce SIDs others need EARLIER in `Default()`.
 
 ---
@@ -173,35 +213,27 @@ Then:
 ## Quality gate & repo conventions (mandatory before every push)
 
 ```sh
-gofmt -w . && test -z "$(gofmt -l .)"
-go vet ./...
-go build ./...
-go test -race ./...          # coverage_test.go MUST stay green
-twilio-migration --coverage  # sanity-check the matrix
+make fmt
+make quality                               # gofmt, vet, golangci-lint, race tests, 100% coverage
+go run ./cmd/twilio-migration --coverage   # sanity-check the matrix
 ```
 
-- Add/keep tests for changed behavior; the migrate package should stay high.
+- Add/keep tests for changed behavior, with assertions that fail without it.
+  Total statement coverage stays at 100%.
 - **When you add a migrator, flip its `Inventory()` row** — the coverage test
   will fail otherwise, which is the point (no silent gaps).
 - Versioning: keep `internal/version.Version` == the linked `voiceml-go-sdk`
   `Version`. Bumping the SDK dep requires bumping the const + re-tagging.
-  Caveat: the Go module proxy immutably pinned `v0.9.2` to the initial commit;
-  cut a new tag (e.g. `v0.9.3`) for a fresh installable release rather than
-  moving `v0.9.2`.
-- twilio-go ceiling: pinned at **v1.30.9**. v1.31.0 removed
-  `rest/assistants/v1` (Twilio deprecated AI Assistants — breaking change),
-  which the `assistants` migrator reads on the source side. Bumping
-  twilio-go past v1.30.9 requires removing the assistants migrator (and
-  re-flipping its `Inventory()` row), or a source fork. Revisit when Twilio
-  sunsets the Assistants API anyway.
+  Never move a published tag: the Go module proxy keeps what it saw first.
 
 ## Key files
 
-- `internal/migrate/migrate.go` — `Migrator`, `Default()`, `Run`, `Result`/`ItemStatus`.
+- `internal/migrate/migrate.go` — `Migrator`, `Default()`, `OptIn()`, `Select`, `Run`, `Result`/`ItemStatus`.
 - `internal/migrate/clients.go` — source/dest client wiring (add sub-clients here).
 - `internal/migrate/coverage.go` — `Inventory()` (authoritative status list).
 - `internal/migrate/coverage_test.go` — the gate.
-- `internal/migrate/{phonenumbers,applications,sip,messaging,queues}.go` — worked examples (`sip.go` for cross-ref remap).
+- `internal/migrate/queues.go` — the simplest migrator; `byoctrunks.go` for cross-ref remap.
+- `internal/migrate/pages.go` — reading all pages of a list without `Iterate`.
 - `internal/migrate/password.go` — `generatePassword()` (never store secrets).
 - `cmd/twilio-migration/main.go` — CLI, report printing, coverage/version flags.
 - `README.md` — user-facing docs + the ⚠️ "credentials are never copied" section.
