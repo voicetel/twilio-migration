@@ -84,6 +84,22 @@ func TestMigrateApplications_DryRunAndErrors(t *testing.T) {
 	}
 }
 
+func TestMigrateApplications_SharedNameFails(t *testing.T) {
+	src := fakeAppSource{apps: []twapi.ApiV2010Application{{FriendlyName: strp("A")}, {FriendlyName: strp("B")}, {FriendlyName: strp("A")}}}
+	dst := &fakeAppDest{}
+
+	res, err := migrateApplications(context.Background(), src, dst, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusFailed) != 2 || res.Items[0].Detail != sharedNameDetail || res.Items[2].Detail != sharedNameDetail {
+		t.Errorf("both applications named A should fail: %+v", res.Items)
+	}
+	if len(dst.created) != 1 || deref(dst.created[0].FriendlyName) != "B" {
+		t.Errorf("created=%+v want only B", dst.created)
+	}
+}
+
 func TestApplicationsName(t *testing.T) {
 	if (Applications{}).Name() != "applications" {
 		t.Errorf("name=%q", Applications{}.Name())
