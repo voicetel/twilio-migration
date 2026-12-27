@@ -1,4 +1,4 @@
-.PHONY: all build test race lint vet fmt cover tidy clean quality bootstrap-health
+.PHONY: all build test race lint vet fmt cover tidy clean quality
 
 BIN := twilio-migration
 PKG := ./...
@@ -34,11 +34,12 @@ tidy:
 clean:
 	rm -f $(BIN) cov.out coverage.out
 
-# Full quality gate with the temporary coverage ratchet (fmt, vet, lint, race+coverage).
-# Delegates to the Claude Code hook script so `make quality` and the hooks stay in sync.
+# Full quality gate: formatting, vet, lint, race tests, 100% statement coverage.
 quality:
-	bash .claude/scripts/quality-gate.sh --enforce
-
-# Verify/repair the local Go MCP bootstrap state.
-bootstrap-health:
-	bash .claude/scripts/bootstrap-local-state.sh --verify --strict
+	@test -z "$$(gofmt -l .)" || { echo "gofmt needed:"; gofmt -l .; exit 1; }
+	go vet $(PKG)
+	golangci-lint run $(PKG)
+	go test -race -covermode=atomic -coverprofile=coverage.out $(PKG)
+	@total="$$(go tool cover -func=coverage.out | awk '/^total:/ {print $$NF}')"; \
+	echo "total coverage: $$total"; \
+	test "$$total" = "100.0%" || { echo "coverage must be 100.0%"; exit 1; }

@@ -153,7 +153,7 @@ Twilio  ──(twilio-go: read)──▶  migrate.Migrator  ──(voiceml-go-sd
    `internal/migrate.Inventory()` (`coverage.go`) to `CovMigrated`.
 3. Add table-driven tests against fakes, and wire the new source sub-client
    into `wiring_test.go`'s `newWiringTestClients` if it's a new one. See
-   `docs/AGENT-HANDOFF.md` for the full pattern and non-negotiable rules.
+   `docs/DEVELOPMENT.md` for the full pattern and non-negotiable rules.
 
 ## Testing
 

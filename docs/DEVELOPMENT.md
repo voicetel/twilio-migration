@@ -1,15 +1,9 @@
-# Agent handoff — twilio-migration
+# Development guide — twilio-migration
 
-Status report for an agent picking up this tool. Read this top to bottom.
-The G1-G7 roadmap (formerly tracked in `docs/PARITY-GAPS.md`, then the Claude
-Code task system) is **complete** — every migratable VoiceV1/Conversations/
-Assistants resource has a migrator; `twilio-migration --coverage` shows an
-empty `[roadmap]` section. See "Extending the tool" below if a new
-create-capable resource appears in a future SDK release.
-
-Last updated by the session that completed G1-G7 (ip-records,
-connection-policies, byoc-trunks, source-ip-mappings, dialing-permissions
-assessment, conversations, assistants).
+How the tool is built, what each migrator covers, and how to add one. Every
+migratable VoiceV1/Conversations/Assistants resource has a migrator;
+`twilio-migration --coverage` shows the live matrix. See "Extending the tool"
+below if a new create-capable resource appears in a future SDK release.
 
 ---
 
@@ -60,8 +54,8 @@ lives in yet another twilio-go package.
 | `sip-trunking` | `sip.go` | domains, cred lists (+ credentials), IP ACLs (+ IPs), domain↔list/ACL mappings; mappings re-pointed by friendly name |
 | `messaging` | `messaging.go` | Messaging Services (messaging/v1 sub-client) |
 | `queues` | `queues.go` | idempotent by friendly name |
-| `ip-records` | `iprecords.go` | Voice v1, idempotent by IP address; produces SIDs `source-ip-mappings` (G4) will need |
-| `connection-policies` | `connectionpolicies.go` | Voice v1, policies idempotent by friendly name, nested Targets idempotent by SIP URI; produces SIDs `byoc-trunks` (G3) will need |
+| `ip-records` | `iprecords.go` | Voice v1, idempotent by IP address; produces SIDs `source-ip-mappings` will need |
+| `connection-policies` | `connectionpolicies.go` | Voice v1, policies idempotent by friendly name, nested Targets idempotent by SIP URI; produces SIDs `byoc-trunks` will need |
 | `byoc-trunks` | `byoctrunks.go` | Voice v1, idempotent by friendly name; re-points `ConnectionPolicySid`/`FromDomainSid` at already-migrated VoiceML SIDs (bridged via friendly name / domain name); runs after `connection-policies` and `sip-trunking` |
 | `source-ip-mappings` | `sourceipmappings.go` | Voice v1, idempotent by the resolved (IP record, SIP domain) pair; re-points `IpRecordSid`/`SipDomainSid` (bridged via IP address / domain name); runs after `ip-records` and `sip-trunking` |
 | `conversations` | `conversations.go` | Conversations v1 CONFIGURATION only: Services (records), default-scope Roles/Users/Conversations(+Participants+Messages+scoped Webhooks)/Config Addresses, account Configuration/ConfigurationWebhook singletons. Deliberately excludes: each Service's own nested Roles/Users/Conversations (default-scope only, owner decision); Credentials (Twilio never returns the push-notification secret material to copy); MessagingServiceSid cross-refs (left unset, optional field) |
@@ -142,7 +136,6 @@ Then:
 1. Register `X{}` in `migrate.Default()` (`migrate.go`) **in dependency order**.
 2. Flip the resource's row in `Inventory()` (`coverage.go`) from `CovRoadmap`
    to `CovMigrated` and drop its `Reason`. The coverage test enforces this.
-   Mark the matching G-task completed in the Claude Code task system.
 3. Add table-driven tests against fakes (`x_test.go`): create / skip-existing /
    dry-run / create-error / list-errors. See `queues_test.go` or
    `iprecords_test.go`.
@@ -188,15 +181,6 @@ twilio-migration --coverage  # sanity-check the matrix
 ```
 
 - Add/keep tests for changed behavior; the migrate package should stay high.
-- **Commit hygiene (this is a PUBLIC repo — strict):** NO AI/agent attribution
-  anywhere — no `Co-authored-by`, no "Generated with", no tool names in commit
-  messages / PR text / comments. NO GPG signing (`--no-gpg-sign`). Verify before
-  every push:
-  ```sh
-  git log @{u}..HEAD --format='%B' | \
-    grep -iE 'co-authored-by:|generated with (claude|cursor|copilot|gpt|ai)|🤖|anthropic' \
-    && echo FAIL || echo OK
-  ```
 - **When you add a migrator, flip its `Inventory()` row** — the coverage test
   will fail otherwise, which is the point (no silent gaps).
 - Versioning: keep `internal/version.Version` == the linked `voiceml-go-sdk`
@@ -220,5 +204,4 @@ twilio-migration --coverage  # sanity-check the matrix
 - `internal/migrate/{phonenumbers,applications,sip,messaging,queues}.go` — worked examples (`sip.go` for cross-ref remap).
 - `internal/migrate/password.go` — `generatePassword()` (never store secrets).
 - `cmd/twilio-migration/main.go` — CLI, report printing, coverage/version flags.
-- Remaining-work checklist (G1-G7): Claude Code task system (TaskList).
 - `README.md` — user-facing docs + the ⚠️ "credentials are never copied" section.
