@@ -2,6 +2,9 @@ package migrate
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
 	"net/url"
 
 	twclient "github.com/twilio/twilio-go/client"
@@ -52,6 +55,11 @@ const (
 	assistantsContentType = "application/x-www-form-urlencoded"
 )
 
+// errAssistantsNotServed reports that assistants.twilio.com answered with a
+// redirect. Since Twilio withdrew the product, the host sends every request to
+// its website instead of to an API.
+var errAssistantsNotServed = errors.New("the Twilio Assistants API is not served any more")
+
 // assistantsReader reads the Twilio Assistants v1 API directly over the
 // Twilio HTTP client. twilio-go v1.31.0 removed its generated Assistants
 // package, so this small reader keeps the migrator working across the
@@ -72,6 +80,10 @@ func fetchAssistantsPage(handler *twclient.RequestHandler, pageURL string, query
 		return page, err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	// The Twilio client returns a redirect as it is instead of following it.
+	if resp.StatusCode >= http.StatusMultipleChoices {
+		return page, fmt.Errorf("%w (HTTP %d)", errAssistantsNotServed, resp.StatusCode)
+	}
 	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
 		return page, err
 	}

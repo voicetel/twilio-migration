@@ -3,6 +3,9 @@ package migrate
 import (
 	"context"
 	"errors"
+	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
 	voiceml "github.com/voicetel/voiceml-go-sdk"
@@ -71,6 +74,9 @@ type fakeAsstDest struct {
 	listAsstKnowledgeErr, attachKnowledgeErr error
 
 	nextIDByPrefix map[string]int
+
+	// meta is returned with the first page of every list.
+	meta voiceml.VoiceV1Meta
 }
 
 // newID returns a fresh, prefix-scoped ID (AS1, AS2, ...; TL1, TL2, ...;
@@ -89,7 +95,7 @@ func (f *fakeAsstDest) ListAssistants(context.Context, voiceml.ListAssistantsPar
 	if f.listAssistantErr != nil {
 		return nil, f.listAssistantErr
 	}
-	return &voiceml.AssistantsV1AssistantList{Assistants: f.existingAssistants}, nil
+	return &voiceml.AssistantsV1AssistantList{Assistants: f.existingAssistants, Meta: f.meta}, nil
 }
 func (f *fakeAsstDest) CreateAssistant(_ context.Context, p *voiceml.CreateAssistantRequest) (*voiceml.AssistantsV1Assistant, error) {
 	if f.createAssistantErr != nil {
@@ -102,7 +108,7 @@ func (f *fakeAsstDest) ListTools(context.Context, voiceml.ListToolsParams) (*voi
 	if f.listToolErr != nil {
 		return nil, f.listToolErr
 	}
-	return &voiceml.AssistantsV1ToolList{Tools: f.existingTools}, nil
+	return &voiceml.AssistantsV1ToolList{Tools: f.existingTools, Meta: f.meta}, nil
 }
 func (f *fakeAsstDest) CreateTool(_ context.Context, p *voiceml.CreateToolRequest) (*voiceml.AssistantsV1Tool, error) {
 	if f.createToolErr != nil {
@@ -115,7 +121,7 @@ func (f *fakeAsstDest) ListKnowledge(context.Context, voiceml.ListKnowledgeParam
 	if f.listKnowledgeErr != nil {
 		return nil, f.listKnowledgeErr
 	}
-	return &voiceml.AssistantsV1KnowledgeList{Knowledge: f.existingKnowledge}, nil
+	return &voiceml.AssistantsV1KnowledgeList{Knowledge: f.existingKnowledge, Meta: f.meta}, nil
 }
 func (f *fakeAsstDest) CreateKnowledge(_ context.Context, p *voiceml.CreateKnowledgeRequest) (*voiceml.AssistantsV1Knowledge, error) {
 	if f.createKnowledgeErr != nil {
@@ -128,7 +134,7 @@ func (f *fakeAsstDest) ListAssistantTools(_ context.Context, assistantID string,
 	if f.listAsstToolErr != nil {
 		return nil, f.listAsstToolErr
 	}
-	return &voiceml.AssistantsV1ToolList{Tools: f.existingAsstTools[assistantID]}, nil
+	return &voiceml.AssistantsV1ToolList{Tools: f.existingAsstTools[assistantID], Meta: f.meta}, nil
 }
 func (f *fakeAsstDest) AttachToolToAssistant(_ context.Context, assistantID, toolID string) error {
 	if f.attachToolErr != nil {
@@ -144,7 +150,7 @@ func (f *fakeAsstDest) ListAssistantKnowledge(_ context.Context, assistantID str
 	if f.listAsstKnowledgeErr != nil {
 		return nil, f.listAsstKnowledgeErr
 	}
-	return &voiceml.AssistantsV1KnowledgeList{Knowledge: f.existingAsstKnow[assistantID]}, nil
+	return &voiceml.AssistantsV1KnowledgeList{Knowledge: f.existingAsstKnow[assistantID], Meta: f.meta}, nil
 }
 func (f *fakeAsstDest) AttachKnowledgeToAssistant(_ context.Context, assistantID, knowledgeID string) error {
 	if f.attachKnowledgeErr != nil {
@@ -178,7 +184,7 @@ func fullAsstSource() fakeAsstSource {
 
 func TestMigrateAssistants_FullSuccess(t *testing.T) {
 	dst := &fakeAsstDest{}
-	res, err := migrateAssistants(context.Background(), fullAsstSource(), dst, Options{})
+	res, err := migrateAssistants(context.Background(), fullAsstSource(), dst, jsonPager{}, Options{})
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -207,7 +213,7 @@ func TestMigrateAssistants_FullSuccess(t *testing.T) {
 
 func TestMigrateAssistants_DryRun(t *testing.T) {
 	dst := &fakeAsstDest{}
-	res, err := migrateAssistants(context.Background(), fullAsstSource(), dst, Options{DryRun: true})
+	res, err := migrateAssistants(context.Background(), fullAsstSource(), dst, jsonPager{}, Options{DryRun: true})
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -217,8 +223,97 @@ func TestMigrateAssistants_DryRun(t *testing.T) {
 	if len(dst.attachedTools) != 0 || len(dst.attachedKnowledge) != 0 {
 		t.Errorf("dry run must not attach: %+v / %+v", dst.attachedTools, dst.attachedKnowledge)
 	}
-	if res.Count(StatusPlanned) == 0 {
-		t.Errorf("expected planned items, got %+v", res.Items)
+	// The assistant, the tool, the knowledge and both attachments.
+	if res.Count(StatusPlanned) != 5 || len(res.Items) != 5 {
+		t.Errorf("expected 5 planned items, got %+v", res.Items)
+	}
+}
+
+func TestMigrateAssistants_DryRunPlansAttachmentsOfExistingAssistant(t *testing.T) {
+	dst := &fakeAsstDest{
+		existingAssistants: []voiceml.AssistantsV1Assistant{{ID: strp("ASexist"), Name: strp("Support Bot")}},
+		existingTools:      []voiceml.AssistantsV1Tool{{ID: strp("TLexist"), Name: strp("lookup")}},
+		existingKnowledge:  []voiceml.AssistantsV1Knowledge{{ID: strp("KNexist"), Name: strp("faq")}},
+		existingAsstKnow:   map[string][]voiceml.AssistantsV1Knowledge{"ASexist": {{ID: strp("KNexist")}}},
+	}
+	res, err := migrateAssistants(context.Background(), fullAsstSource(), dst, jsonPager{}, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	want := []ItemResult{
+		{ID: "tool-attachment lookup (Support Bot)", Status: StatusPlanned},
+		{ID: "knowledge-attachment faq (Support Bot)", Status: StatusSkipped, Detail: "already attached on VoiceML"},
+	}
+	if got := res.Items[3:]; !slices.Equal(got, want) {
+		t.Errorf("attachments = %+v, want %+v", got, want)
+	}
+	if len(dst.attachedTools)+len(dst.attachedKnowledge) != 0 {
+		t.Errorf("dry run must not attach: %+v / %+v", dst.attachedTools, dst.attachedKnowledge)
+	}
+}
+
+// TestMigrateAssistants_ReadsEveryPage puts everything that exists on VoiceML
+// on the second page of its list.
+func TestMigrateAssistants_ReadsEveryPage(t *testing.T) {
+	dst := &fakeAsstDest{meta: nextMeta("p2")}
+	pager := jsonPager{"p2": `{
+		"assistants": [{"id":"ASexist","name":"Support Bot"}],
+		"tools": [{"id":"TLexist","name":"lookup"}],
+		"knowledge": [{"id":"KNexist","name":"faq"}]
+	}`}
+	res, err := migrateAssistants(context.Background(), fullAsstSource(), dst, pager, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusSkipped) != 5 || len(res.Items) != 5 {
+		t.Errorf("expected 5 skipped items, got %+v", res.Items)
+	}
+}
+
+func TestMigrateAssistants_SharedNamesFail(t *testing.T) {
+	src := fakeAsstSource{
+		assistants:      []assistant{{ID: "AA1", Name: "Bot"}, {ID: "AA2", Name: "Bot"}, {ID: "AA3", Name: "Other"}},
+		tools:           []assistantTool{{Name: "lookup"}, {Name: "lookup"}},
+		knowledge:       []assistantKnowledge{{Name: "faq"}, {Name: "faq"}},
+		toolsByAsst:     map[string][]assistantTool{"AA3": {{Name: "lookup"}}},
+		knowledgeByAsst: map[string][]assistantKnowledge{"AA3": {{Name: "faq"}}},
+	}
+	// VoiceML already has one of each: it must not be taken for either.
+	dst := &fakeAsstDest{
+		existingTools:     []voiceml.AssistantsV1Tool{{ID: strp("TLexist"), Name: strp("lookup")}},
+		existingKnowledge: []voiceml.AssistantsV1Knowledge{{ID: strp("KNexist"), Name: strp("faq")}},
+	}
+	res, err := migrateAssistants(context.Background(), src, dst, jsonPager{}, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if len(dst.createdAssistants) != 1 || dst.createdAssistants[0].Name != "Other" {
+		t.Errorf("only the assistant with its own name should be created, got %+v", dst.createdAssistants)
+	}
+	if len(dst.createdTools)+len(dst.createdKnowledge)+len(dst.attachedTools)+len(dst.attachedKnowledge) != 0 {
+		t.Errorf("items sharing a name must not be created or attached: %+v", dst)
+	}
+	// Two assistants, two tools, two knowledge sources, two attachments.
+	if res.Count(StatusFailed) != 8 {
+		t.Errorf("expected 8 failures, got %+v", res.Items)
+	}
+}
+
+func TestMigrateAssistants_ProductNotServed(t *testing.T) {
+	redirect := assistantsJSON("<html>moved</html>")
+	src, _ := newAssistantsTestReader(map[string]func() (*http.Response, error){
+		"GET /v1/Assistants?PageSize=50": func() (*http.Response, error) {
+			resp, err := redirect()
+			resp.StatusCode = http.StatusMovedPermanently // no Location: the client hands it back as it is
+			return resp, err
+		},
+	})
+	res, err := migrateAssistants(context.Background(), src, &fakeAsstDest{}, jsonPager{}, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].Status != StatusSkipped || !strings.Contains(res.Items[0].Detail, "not served any more (HTTP 301)") {
+		t.Errorf("expected one skipped item saying so, got %+v", res.Items)
 	}
 }
 
@@ -230,7 +325,7 @@ func TestMigrateAssistants_EmptyNames(t *testing.T) {
 		tools:      []assistantTool{{}},
 		knowledge:  []assistantKnowledge{{}},
 	}
-	res, err := migrateAssistants(context.Background(), src, &fakeAsstDest{}, Options{})
+	res, err := migrateAssistants(context.Background(), src, &fakeAsstDest{}, jsonPager{}, Options{})
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -251,7 +346,7 @@ func TestMigrateAssistants_SkipsExisting(t *testing.T) {
 	dst.existingAsstTools = map[string][]voiceml.AssistantsV1Tool{"ASexist": {{ID: strp("TLexist")}}}
 	dst.existingAsstKnow = map[string][]voiceml.AssistantsV1Knowledge{"ASexist": {{ID: strp("KNexist")}}}
 
-	res, err := migrateAssistants(context.Background(), src, dst, Options{})
+	res, err := migrateAssistants(context.Background(), src, dst, jsonPager{}, Options{})
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -275,7 +370,7 @@ func TestMigrateAssistants_CreateErrors(t *testing.T) {
 		createToolErr:      errors.New("x"),
 		createKnowledgeErr: errors.New("x"),
 	}
-	res, err := migrateAssistants(context.Background(), src, dst, Options{})
+	res, err := migrateAssistants(context.Background(), src, dst, jsonPager{}, Options{})
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -290,7 +385,7 @@ func TestMigrateAssistants_AttachErrors(t *testing.T) {
 		attachToolErr:      errors.New("x"),
 		attachKnowledgeErr: errors.New("x"),
 	}
-	res, err := migrateAssistants(context.Background(), src, dst, Options{})
+	res, err := migrateAssistants(context.Background(), src, dst, jsonPager{}, Options{})
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -307,7 +402,7 @@ func TestMigrateAssistants_UnresolvableAttachments(t *testing.T) {
 		toolsByAsst:     map[string][]assistantTool{"AAold": {{Name: "ghost-tool"}}},
 		knowledgeByAsst: map[string][]assistantKnowledge{"AAold": {{Name: "ghost-knowledge"}}},
 	}
-	res, err := migrateAssistants(context.Background(), src, &fakeAsstDest{}, Options{})
+	res, err := migrateAssistants(context.Background(), src, &fakeAsstDest{}, jsonPager{}, Options{})
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -338,7 +433,7 @@ func TestMigrateAssistants_ListErrors(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if _, err := migrateAssistants(context.Background(), c.src, c.dst, Options{}); err == nil {
+			if _, err := migrateAssistants(context.Background(), c.src, c.dst, jsonPager{}, Options{}); err == nil {
 				t.Errorf("%s: want error", c.name)
 			}
 		})
