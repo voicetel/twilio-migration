@@ -123,11 +123,18 @@ func Select(all []Migrator, only []string) (selected []Migrator, unknown []strin
 	return selected, unknown
 }
 
-// Run executes each migrator in turn. A migrator that fails to enumerate its
-// resource is recorded as a single failed item and does not stop the run.
-func Run(ctx context.Context, c *Clients, migrators []Migrator, opts Options) []Result {
-	results := make([]Result, 0, len(migrators))
+// Run executes each migrator in turn and hands its Result to done as soon as it
+// finishes, so that details which exist nowhere else (generated passwords) are
+// not held back until the end of the run. A migrator that fails to enumerate
+// its resource is recorded as a single failed item and does not stop the run.
+//
+// Once ctx is cancelled no further migrator starts, and Run returns ctx's
+// error. The Result of a migrator already running is still handed to done.
+func Run(ctx context.Context, c *Clients, migrators []Migrator, opts Options, done func(Result)) error {
 	for _, m := range migrators {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		res, err := m.Migrate(ctx, c, opts)
 		if res.Resource == "" {
 			res.Resource = m.Name()
@@ -139,7 +146,7 @@ func Run(ctx context.Context, c *Clients, migrators []Migrator, opts Options) []
 				Detail: err.Error(),
 			})
 		}
-		results = append(results, res)
+		done(res)
 	}
-	return results
+	return ctx.Err()
 }

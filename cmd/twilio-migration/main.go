@@ -13,8 +13,11 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"golang.org/x/term"
 
@@ -91,39 +94,56 @@ func run() error {
 		return err
 	}
 
-	results := migrate.Run(context.Background(), clients, selected, migrate.Options{DryRun: cfg.DryRun})
-	failures := report(os.Stdout, results)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	stderr := os.Stderr
+	defer context.AfterFunc(ctx, func() {
+		// Give the signals back their default action: a second one quits at once.
+		stop()
+		_, _ = fmt.Fprintln(stderr, "\ninterrupted: stopping after the current resource (interrupt again to quit now; generated passwords not yet shown would be lost)")
+	})()
+
+	return migrateAll(ctx, os.Stdout, clients, selected, migrate.Options{DryRun: cfg.DryRun})
+}
+
+// migrateAll runs the migrators, printing each one's outcome as it finishes. It
+// returns an error if any item failed or the run was interrupted.
+func migrateAll(ctx context.Context, w io.Writer, c *migrate.Clients, ms []migrate.Migrator, opts migrate.Options) error {
+	ran, failures := 0, 0
+	_, _ = fmt.Fprintln(w, "\nResults:")
+	err := migrate.Run(ctx, c, ms, opts, func(r migrate.Result) {
+		ran++
+		failures += report(w, r)
+	})
+	if err != nil {
+		return fmt.Errorf("run interrupted after %d of %d resource(s), %d item(s) failed: %w", ran, len(ms), failures, err)
+	}
 	if failures > 0 {
 		return fmt.Errorf("%d item(s) failed", failures)
 	}
-
 	return nil
 }
 
-// report prints a per-resource summary and returns the total failure count.
-func report(w *os.File, results []migrate.Result) int {
-	total := 0
-	_, _ = fmt.Fprintln(w, "\nResults:")
-	for _, r := range results {
-		_, _ = fmt.Fprintf(w, "  %-16s created=%d skipped=%d planned=%d failed=%d\n",
-			r.Resource,
-			r.Count(migrate.StatusCreated),
-			r.Count(migrate.StatusSkipped),
-			r.Count(migrate.StatusPlanned),
-			r.Count(migrate.StatusFailed),
-		)
-		for _, it := range r.Items {
-			switch {
-			case it.Status == migrate.StatusFailed:
-				_, _ = fmt.Fprintf(w, "      FAILED %s: %s\n", it.ID, it.Detail)
-			case it.Status == migrate.StatusCreated && it.Detail != "":
-				// Surfaces generated SIP credential passwords for redistribution.
-				_, _ = fmt.Fprintf(w, "      %s: %s\n", it.ID, it.Detail)
-			}
+// report prints one resource's summary and returns its failure count.
+func report(w io.Writer, r migrate.Result) int {
+	failed := r.Count(migrate.StatusFailed)
+	_, _ = fmt.Fprintf(w, "  %-16s created=%d skipped=%d planned=%d failed=%d\n",
+		r.Resource,
+		r.Count(migrate.StatusCreated),
+		r.Count(migrate.StatusSkipped),
+		r.Count(migrate.StatusPlanned),
+		failed,
+	)
+	for _, it := range r.Items {
+		switch {
+		case it.Status == migrate.StatusFailed:
+			_, _ = fmt.Fprintf(w, "      FAILED %s: %s\n", it.ID, it.Detail)
+		case it.Status == migrate.StatusCreated && it.Detail != "":
+			// Surfaces generated SIP credential passwords for redistribution.
+			_, _ = fmt.Fprintf(w, "      %s: %s\n", it.ID, it.Detail)
 		}
-		total += r.Count(migrate.StatusFailed)
 	}
-	return total
+	return failed
 }
 
 // printCoverage prints the resource coverage matrix grouped by status.
