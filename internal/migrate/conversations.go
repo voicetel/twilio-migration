@@ -525,8 +525,8 @@ func migrateConvConfigAddresses(ctx context.Context, src conversationsSource, ds
 	if err != nil {
 		return fmt.Errorf("list VoiceML config addresses: %w", err)
 	}
-	have := make(map[string]bool, len(existing.Addresses))
-	for _, a := range existing.Addresses {
+	have := make(map[string]bool, len(existing.AddressConfigurations))
+	for _, a := range existing.AddressConfigurations {
 		have[deref(a.Type)+"|"+deref(a.Address)] = true
 	}
 

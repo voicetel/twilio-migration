@@ -37,7 +37,7 @@ func (f *fakeQueueDest) Create(_ context.Context, p voiceml.CreateQueueParams) (
 		return nil, f.createErr
 	}
 	f.created = append(f.created, p)
-	return &voiceml.Queue{FriendlyName: p.FriendlyName}, nil
+	return &voiceml.Queue{FriendlyName: strp(p.FriendlyName)}, nil
 }
 
 func TestMigrateQueues(t *testing.T) {
@@ -46,7 +46,7 @@ func TestMigrateQueues(t *testing.T) {
 		{FriendlyName: strp("Sales")}, // exists → skip
 		{FriendlyName: nil},           // no name → fail
 	}}
-	dst := &fakeQueueDest{existing: []voiceml.Queue{{FriendlyName: "Sales"}}}
+	dst := &fakeQueueDest{existing: []voiceml.Queue{{FriendlyName: strp("Sales")}}}
 
 	res, err := migrateQueues(context.Background(), src, dst, Options{})
 	if err != nil {

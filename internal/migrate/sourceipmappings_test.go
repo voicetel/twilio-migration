@@ -74,7 +74,7 @@ func sampleDomainSource() fakeByocDomainSource {
 
 func TestMigrateSourceIPMappings_FullRemap(t *testing.T) {
 	dst := &fakeSourceIPMappingDest{existingRecords: []voiceml.VoiceV1IpRecord{{Sid: strp("ILnew"), IpAddress: strp("203.0.113.4")}}}
-	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: "SDnew", DomainName: "acme.vml.voice.tel"}}}
+	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}}
 
 	res, err := migrateSourceIPMappings(context.Background(), sampleMappingSource(), sampleDomainSource(), dst, domainDst, Options{})
 	if err != nil {
@@ -121,7 +121,7 @@ func TestMigrateSourceIPMappings_SkipsExisting(t *testing.T) {
 		existingRecords:  []voiceml.VoiceV1IpRecord{{Sid: strp("ILnew"), IpAddress: strp("203.0.113.4")}},
 		existingMappings: []voiceml.VoiceV1SourceIpMapping{{IpRecordSid: strp("ILnew"), SipDomainSid: strp("SDnew")}},
 	}
-	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: "SDnew", DomainName: "acme.vml.voice.tel"}}}
+	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}}
 
 	res, err := migrateSourceIPMappings(context.Background(), sampleMappingSource(), sampleDomainSource(), dst, domainDst, Options{})
 	if err != nil {
@@ -134,7 +134,7 @@ func TestMigrateSourceIPMappings_SkipsExisting(t *testing.T) {
 
 func TestMigrateSourceIPMappings_DryRun(t *testing.T) {
 	dst := &fakeSourceIPMappingDest{existingRecords: []voiceml.VoiceV1IpRecord{{Sid: strp("ILnew"), IpAddress: strp("203.0.113.4")}}}
-	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: "SDnew", DomainName: "acme.vml.voice.tel"}}}
+	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}}
 
 	res, err := migrateSourceIPMappings(context.Background(), sampleMappingSource(), sampleDomainSource(), dst, domainDst, Options{DryRun: true})
 	if err != nil {
@@ -150,7 +150,7 @@ func TestMigrateSourceIPMappings_CreateError(t *testing.T) {
 		existingRecords: []voiceml.VoiceV1IpRecord{{Sid: strp("ILnew"), IpAddress: strp("203.0.113.4")}},
 		createErr:       errors.New("boom"),
 	}
-	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: "SDnew", DomainName: "acme.vml.voice.tel"}}}
+	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}}
 
 	res, err := migrateSourceIPMappings(context.Background(), sampleMappingSource(), sampleDomainSource(), dst, domainDst, Options{})
 	if err != nil {
@@ -181,7 +181,7 @@ func TestMigrateSourceIPMappings_ListErrors(t *testing.T) {
 			dst := c.dst
 			if c.name == "voiceml mappings" {
 				dst.existingRecords = []voiceml.VoiceV1IpRecord{{Sid: strp("ILnew"), IpAddress: strp("203.0.113.4")}}
-				c.domainDst.existing = []voiceml.SIPDomain{{Sid: "SDnew", DomainName: "acme.vml.voice.tel"}}
+				c.domainDst.existing = []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}
 			}
 			if _, err := migrateSourceIPMappings(context.Background(), c.src, c.domainSrc, dst, c.domainDst, Options{}); err == nil {
 				t.Errorf("%s: want error", c.name)

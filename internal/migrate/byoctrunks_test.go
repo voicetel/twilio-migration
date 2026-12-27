@@ -97,7 +97,7 @@ func TestMigrateByocTrunks_FullRemap(t *testing.T) {
 	}
 	domainSrc := fakeByocDomainSource{domains: []twapi.ApiV2010SipDomain{{Sid: strp("SDold"), DomainName: strp("acme.vml.voice.tel")}}}
 	dst := &fakeByocTrunkDest{existingPolicies: []voiceml.VoiceV1ConnectionPolicy{{Sid: strp("NYnew"), FriendlyName: strp("Primary")}}}
-	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: "SDnew", DomainName: "acme.vml.voice.tel"}}}
+	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}}
 
 	res, err := migrateByocTrunks(context.Background(), src, domainSrc, dst, domainDst, Options{})
 	if err != nil {

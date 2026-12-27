@@ -37,7 +37,7 @@ func (f *fakeAppDest) Create(_ context.Context, p voiceml.ApplicationParams) (*v
 		return nil, f.createErr
 	}
 	f.created = append(f.created, p)
-	return &voiceml.Application{FriendlyName: deref(p.FriendlyName)}, nil
+	return &voiceml.Application{FriendlyName: strp(deref(p.FriendlyName))}, nil
 }
 
 func TestMigrateApplications_CreatesSkipsFails(t *testing.T) {
@@ -46,7 +46,7 @@ func TestMigrateApplications_CreatesSkipsFails(t *testing.T) {
 		{FriendlyName: strp("Existing")}, // already present → skip
 		{FriendlyName: nil},              // no name → failed
 	}}
-	dst := &fakeAppDest{existing: []voiceml.Application{{FriendlyName: "Existing"}}}
+	dst := &fakeAppDest{existing: []voiceml.Application{{FriendlyName: strp("Existing")}}}
 
 	res, err := migrateApplications(context.Background(), src, dst, Options{})
 	if err != nil {

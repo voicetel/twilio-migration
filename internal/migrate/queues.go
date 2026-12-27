@@ -44,7 +44,7 @@ func migrateQueues(ctx context.Context, src queueSource, dst queueDest, opts Opt
 
 	have := make(map[string]bool, len(existing.Queues))
 	for _, q := range existing.Queues {
-		have[q.FriendlyName] = true
+		have[voiceml.StringValue(q.FriendlyName)] = true
 	}
 
 	for _, q := range queues {

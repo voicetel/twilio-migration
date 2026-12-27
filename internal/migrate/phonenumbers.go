@@ -54,7 +54,7 @@ func migratePhoneNumbers(ctx context.Context, src phoneSource, dst phoneDest, ap
 
 	have := make(map[string]bool, len(existing.IncomingPhoneNumbers))
 	for _, n := range existing.IncomingPhoneNumbers {
-		have[n.PhoneNumber] = true
+		have[voiceml.StringValue(n.PhoneNumber)] = true
 	}
 
 	var appSIDs map[string]string

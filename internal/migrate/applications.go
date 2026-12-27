@@ -48,7 +48,7 @@ func migrateApplications(ctx context.Context, src appSource, dst appDest, opts O
 
 	have := make(map[string]bool, len(existing.Applications))
 	for _, a := range existing.Applications {
-		have[a.FriendlyName] = true
+		have[voiceml.StringValue(a.FriendlyName)] = true
 	}
 
 	for _, a := range apps {
@@ -124,7 +124,7 @@ func applicationSIDMap(ctx context.Context, src appSource, dst appDest) (map[str
 
 	byName := make(map[string]string, len(existing.Applications))
 	for _, a := range existing.Applications {
-		byName[a.FriendlyName] = a.Sid
+		byName[voiceml.StringValue(a.FriendlyName)] = voiceml.StringValue(a.Sid)
 	}
 
 	out := make(map[string]string, len(apps))

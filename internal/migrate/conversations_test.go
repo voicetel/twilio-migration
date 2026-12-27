@@ -231,7 +231,7 @@ func (f *fakeConvDest) ListConfigAddresses(context.Context, voiceml.V1PageParams
 	if f.listConfigAddrErr != nil {
 		return nil, f.listConfigAddrErr
 	}
-	return &voiceml.ConversationsV1ConfigAddressList{Addresses: f.existingConfigAddrs}, nil
+	return &voiceml.ConversationsV1ConfigAddressList{AddressConfigurations: f.existingConfigAddrs}, nil
 }
 func (f *fakeConvDest) CreateConfigAddress(_ context.Context, p voiceml.CreateConfigAddressRequest) (*voiceml.ConversationsV1ConfigAddress, error) {
 	if f.createConfigAddrErr != nil {

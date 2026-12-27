@@ -41,7 +41,7 @@ func (f *fakePhoneDest) Create(_ context.Context, p voiceml.CreateIncomingPhoneN
 		return nil, f.createErr
 	}
 	f.created = append(f.created, p)
-	return &voiceml.IncomingPhoneNumber{PhoneNumber: p.PhoneNumber}, nil
+	return &voiceml.IncomingPhoneNumber{PhoneNumber: strp(p.PhoneNumber)}, nil
 }
 
 func TestMigratePhoneNumbers_CreatesAndSkips(t *testing.T) {
@@ -50,7 +50,7 @@ func TestMigratePhoneNumbers_CreatesAndSkips(t *testing.T) {
 		{PhoneNumber: strp("+12025550101")}, // already on VoiceML → skipped
 		{PhoneNumber: nil},                  // no number → failed
 	}}
-	dst := &fakePhoneDest{existing: []voiceml.IncomingPhoneNumber{{PhoneNumber: "+12025550101"}}}
+	dst := &fakePhoneDest{existing: []voiceml.IncomingPhoneNumber{{PhoneNumber: strp("+12025550101")}}}
 
 	res, err := migratePhoneNumbers(context.Background(), src, dst, fakeAppSource{}, &fakeAppDest{}, Options{})
 	if err != nil {
@@ -216,8 +216,8 @@ func TestMigratePhoneNumbers_RemapsApplicationBindings(t *testing.T) {
 		{Sid: strp("APnotmigrated"), FriendlyName: strp("Elsewhere")},
 	}}
 	appDst := &recordingAppDest{fakeAppDest: fakeAppDest{existing: []voiceml.Application{
-		{Sid: "APvoicemlvoice", FriendlyName: "Voice App"},
-		{Sid: "APvoicemlsms", FriendlyName: "SMS App"},
+		{Sid: strp("APvoicemlvoice"), FriendlyName: strp("Voice App")},
+		{Sid: strp("APvoicemlsms"), FriendlyName: strp("SMS App")},
 	}}}
 	dst := &fakePhoneDest{}
 
@@ -300,7 +300,7 @@ func TestMigratePhoneNumbers_NoApplicationLookupWhenNotNeeded(t *testing.T) {
 	t.Run("already on VoiceML", func(t *testing.T) {
 		apps := &recordingAppDest{}
 		src := fakePhoneSource{nums: []twapi.ApiV2010IncomingPhoneNumber{bound}}
-		dst := &fakePhoneDest{existing: []voiceml.IncomingPhoneNumber{{PhoneNumber: "+12025550100"}}}
+		dst := &fakePhoneDest{existing: []voiceml.IncomingPhoneNumber{{PhoneNumber: strp("+12025550100")}}}
 
 		res, err := migratePhoneNumbers(context.Background(), src, dst, fakeAppSource{}, apps, Options{})
 		if err != nil || res.Count(StatusSkipped) != 1 || apps.calls != 0 {

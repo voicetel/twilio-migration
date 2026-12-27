@@ -179,7 +179,7 @@ func byocDomainSIDMap(ctx context.Context, src byocDomainSource, dst byocDomainD
 
 	newSIDByName := make(map[string]string, len(voicemlDomains.Domains))
 	for _, d := range voicemlDomains.Domains {
-		newSIDByName[d.DomainName] = d.Sid
+		newSIDByName[voiceml.StringValue(d.DomainName)] = voiceml.StringValue(d.Sid)
 	}
 
 	newSIDByOldSID := make(map[string]string, len(twilioDomains))

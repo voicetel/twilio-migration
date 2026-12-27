@@ -120,7 +120,7 @@ func (r *sipRun) migrateCredentialLists() error {
 		return fmt.Errorf("list VoiceML SIP credential lists: %w", err)
 	}
 	for _, l := range existing.CredentialLists {
-		r.credListByName[deref(l.FriendlyName)] = l.Sid
+		r.credListByName[deref(l.FriendlyName)] = voiceml.StringValue(l.Sid)
 	}
 
 	for _, l := range lists {
@@ -140,7 +140,7 @@ func (r *sipRun) migrateCredentialLists() error {
 				r.add("credential-list "+name, StatusFailed, cErr.Error())
 				continue
 			}
-			newSID = created.Sid
+			newSID = voiceml.StringValue(created.Sid)
 			r.credListByName[name] = newSID
 			r.add("credential-list "+name, StatusCreated, "")
 		}
@@ -171,7 +171,7 @@ func (r *sipRun) migrateCredentials(twilioListSid, twilioListLabel, voicemlListS
 	}
 	have := make(map[string]bool, len(existing.Credentials))
 	for _, c := range existing.Credentials {
-		have[c.Username] = true
+		have[voiceml.StringValue(c.Username)] = true
 	}
 
 	for _, cr := range creds {
@@ -216,7 +216,7 @@ func (r *sipRun) migrateAccessControlLists() error {
 		return fmt.Errorf("list VoiceML SIP IP ACLs: %w", err)
 	}
 	for _, a := range existing.IpAccessControlLists {
-		r.aclByName[deref(a.FriendlyName)] = a.Sid
+		r.aclByName[deref(a.FriendlyName)] = voiceml.StringValue(a.Sid)
 	}
 
 	for _, a := range acls {
@@ -236,7 +236,7 @@ func (r *sipRun) migrateAccessControlLists() error {
 				r.add("ip-acl "+name, StatusFailed, cErr.Error())
 				continue
 			}
-			newSID = created.Sid
+			newSID = voiceml.StringValue(created.Sid)
 			r.aclByName[name] = newSID
 			r.add("ip-acl "+name, StatusCreated, "")
 		}
@@ -264,7 +264,7 @@ func (r *sipRun) migrateIPAddresses(twilioACLSid, aclLabel, voicemlACLSid string
 	}
 	have := make(map[string]bool, len(existing.IpAddresses))
 	for _, ip := range existing.IpAddresses {
-		have[ip.IpAddress] = true
+		have[voiceml.StringValue(ip.IpAddress)] = true
 	}
 
 	for _, ip := range addrs {
@@ -309,7 +309,7 @@ func (r *sipRun) migrateDomains() error {
 		return fmt.Errorf("list VoiceML SIP domains: %w", err)
 	}
 	for _, d := range existing.Domains {
-		r.domainBySID[d.DomainName] = d.Sid
+		r.domainBySID[voiceml.StringValue(d.DomainName)] = voiceml.StringValue(d.Sid)
 	}
 
 	for _, d := range domains {
@@ -333,7 +333,7 @@ func (r *sipRun) migrateDomains() error {
 				r.add(id, StatusFailed, cErr.Error())
 				continue
 			}
-			r.domainBySID[name] = created.Sid
+			r.domainBySID[name] = voiceml.StringValue(created.Sid)
 			r.add(id, StatusCreated, "")
 		}
 	}
@@ -381,7 +381,7 @@ func (r *sipRun) migrateCredListMappings(twilioDomainSid, domainName, newDomainS
 	}
 	mapped := make(map[string]bool, len(existing.CredentialListMappings))
 	for _, m := range existing.CredentialListMappings {
-		mapped[m.Sid] = true
+		mapped[voiceml.StringValue(m.Sid)] = true
 	}
 
 	for _, m := range maps {
@@ -418,7 +418,7 @@ func (r *sipRun) migrateACLMappings(twilioDomainSid, domainName, newDomainSID st
 	}
 	mapped := make(map[string]bool, len(existing.IpAccessControlListMappings))
 	for _, m := range existing.IpAccessControlListMappings {
-		mapped[m.Sid] = true
+		mapped[voiceml.StringValue(m.Sid)] = true
 	}
 
 	for _, m := range maps {
