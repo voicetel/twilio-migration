@@ -461,3 +461,19 @@ func TestAllByocDomains_Pages(t *testing.T) {
 		t.Errorf("got=%+v err=%v", got, err)
 	}
 }
+
+func TestMigrateByocTrunks_DryRunPlansDomainLinkForPlannedTrunk(t *testing.T) {
+	src := fakeByocTrunkSource{trunks: []twvoice.VoiceV1ByocTrunk{{Sid: strp("BYold"), FriendlyName: strp("Carrier"), FromDomainSid: strp("SDold")}}}
+	domainSrc := fakeByocDomainSource{domains: []twapi.ApiV2010SipDomain{{
+		Sid: strp("SDold"), DomainName: strp("acme.sip.twilio.com"), ByocTrunkSid: strp("BYold"),
+	}}}
+	domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}}
+
+	res, err := migrateByocTrunks(context.Background(), src, domainSrc, &fakeByocTrunkDest{}, domainDst, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.HasFailures() || res.Count(StatusPlanned) != 2 || len(domainDst.updatedDomains) != 0 {
+		t.Errorf("result=%+v updates=%v", res, domainDst.updatedDomains)
+	}
+}

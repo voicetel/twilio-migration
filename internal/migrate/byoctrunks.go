@@ -195,6 +195,10 @@ func linkDomainTrunks(ctx context.Context, domainSrc byocDomainSource, domainDst
 		}
 		newTrunkSID, trunkOK := newTrunkSIDByName[trunkName]
 		if !trunkOK {
+			if opts.DryRun {
+				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})
+				continue
+			}
 			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: "no migrated BYOC trunk named " + trunkName})
 			continue
 		}
