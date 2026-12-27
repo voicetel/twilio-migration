@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -20,7 +21,7 @@ func newRun(src sipSource, domains sipDomainsDest, credLists sipCredListsDest, a
 		ctx: context.Background(), src: src, domains: domains, credLists: credLists, acls: acls,
 		pager: &fakeSIPPager{}, phoneSrc: fakePhoneSource{}, phoneDst: &fakePhoneDest{},
 		opts: opts, res: &res,
-		credListByName: map[string]string{}, aclByName: map[string]string{}, domainBySID: map[string]string{},
+		credListSIDByOldSID: map[string]string{}, aclSIDByOldSID: map[string]string{}, domainBySID: map[string]string{},
 	}
 }
 
@@ -106,11 +107,12 @@ func (f fakeSIPSource) ListSipAuthRegistrationsCredentialListMapping(domainSid s
 }
 
 type fakeSIPCredLists struct {
-	existing     []voiceml.SIPCredentialList
-	existingCred []voiceml.SIPCredential
-	created      []string // friendly names
-	credentials  []voiceml.CreateSIPCredentialParams
-	nextSID      int
+	existing         []voiceml.SIPCredentialList
+	existingCred     []voiceml.SIPCredential
+	created          []string // friendly names
+	credentials      []voiceml.CreateSIPCredentialParams
+	credentialListID []string // list SID each credential was created under
+	nextSID          int
 
 	listErr, createErr, listCredErr, createCredErr error
 }
@@ -127,7 +129,7 @@ func (f *fakeSIPCredLists) Create(_ context.Context, p voiceml.CreateSIPCredenti
 	}
 	f.created = append(f.created, p.FriendlyName)
 	f.nextSID++
-	return &voiceml.SIPCredentialList{Sid: strp("CLnew"), FriendlyName: strp(p.FriendlyName)}, nil
+	return &voiceml.SIPCredentialList{Sid: strp(fmt.Sprintf("CLnew%d", f.nextSID)), FriendlyName: strp(p.FriendlyName)}, nil
 }
 func (f *fakeSIPCredLists) ListCredentials(context.Context, string, voiceml.ListPageParams) (*voiceml.SIPCredentialPage, error) {
 	if f.listCredErr != nil {
@@ -135,11 +137,12 @@ func (f *fakeSIPCredLists) ListCredentials(context.Context, string, voiceml.List
 	}
 	return &voiceml.SIPCredentialPage{Credentials: f.existingCred}, nil
 }
-func (f *fakeSIPCredLists) CreateCredential(_ context.Context, _ string, p voiceml.CreateSIPCredentialParams) (*voiceml.SIPCredential, error) {
+func (f *fakeSIPCredLists) CreateCredential(_ context.Context, listSID string, p voiceml.CreateSIPCredentialParams) (*voiceml.SIPCredential, error) {
 	if f.createCredErr != nil {
 		return nil, f.createCredErr
 	}
 	f.credentials = append(f.credentials, p)
+	f.credentialListID = append(f.credentialListID, listSID)
 	return &voiceml.SIPCredential{Username: strp(p.Username)}, nil
 }
 
@@ -148,6 +151,8 @@ type fakeSIPACLs struct {
 	existingIP []voiceml.SIPIpAddress
 	created    []string
 	ips        []voiceml.CreateSIPIpAddressParams
+	ipListID   []string // ACL SID each IP was created under
+	nextSID    int
 
 	listErr, createErr, listIPErr, createIPErr error
 }
@@ -163,7 +168,8 @@ func (f *fakeSIPACLs) Create(_ context.Context, p voiceml.CreateSIPIpAccessContr
 		return nil, f.createErr
 	}
 	f.created = append(f.created, p.FriendlyName)
-	return &voiceml.SIPIpAccessControlList{Sid: strp("ALnew"), FriendlyName: strp(p.FriendlyName)}, nil
+	f.nextSID++
+	return &voiceml.SIPIpAccessControlList{Sid: strp(fmt.Sprintf("ALnew%d", f.nextSID)), FriendlyName: strp(p.FriendlyName)}, nil
 }
 func (f *fakeSIPACLs) ListIpAddresses(context.Context, string, voiceml.ListSIPParams) (*voiceml.SIPIpAddressList, error) {
 	if f.listIPErr != nil {
@@ -171,11 +177,12 @@ func (f *fakeSIPACLs) ListIpAddresses(context.Context, string, voiceml.ListSIPPa
 	}
 	return &voiceml.SIPIpAddressList{IpAddresses: f.existingIP}, nil
 }
-func (f *fakeSIPACLs) CreateIpAddress(_ context.Context, _ string, p voiceml.CreateSIPIpAddressParams) (*voiceml.SIPIpAddress, error) {
+func (f *fakeSIPACLs) CreateIpAddress(_ context.Context, aclSID string, p voiceml.CreateSIPIpAddressParams) (*voiceml.SIPIpAddress, error) {
 	if f.createIPErr != nil {
 		return nil, f.createIPErr
 	}
 	f.ips = append(f.ips, p)
+	f.ipListID = append(f.ipListID, aclSID)
 	return &voiceml.SIPIpAddress{IpAddress: strp(p.IpAddress)}, nil
 }
 
@@ -189,6 +196,9 @@ type fakeSIPDomains struct {
 	credMaps        []string // credential-list SIDs mapped
 	aclMaps         []string // ACL SIDs mapped
 	regMaps         []string // credential-list SIDs registered
+	credMapCalls    int
+	aclMapCalls     int
+	regMapCalls     int
 	credMapNext     *string
 	aclMapNext      *string
 	regMapNext      *string
@@ -218,6 +228,7 @@ func (f *fakeSIPDomains) ListCredentialListMappings(context.Context, string, voi
 	return &voiceml.SIPCredentialListMappingList{CredentialListMappings: f.existingCredMap, Page: voiceml.Page{NextPageURI: f.credMapNext}}, nil
 }
 func (f *fakeSIPDomains) CreateCredentialListMapping(_ context.Context, _ string, p voiceml.CreateSIPCredentialListMappingParams) (*voiceml.SIPDomainMapping, error) {
+	f.credMapCalls++
 	if f.createCredMapErr != nil {
 		return nil, f.createCredMapErr
 	}
@@ -231,6 +242,7 @@ func (f *fakeSIPDomains) ListIpAccessControlListMappings(context.Context, string
 	return &voiceml.SIPIpAccessControlListMappingList{IpAccessControlListMappings: f.existingACLMap, Page: voiceml.Page{NextPageURI: f.aclMapNext}}, nil
 }
 func (f *fakeSIPDomains) CreateIpAccessControlListMapping(_ context.Context, _ string, p voiceml.CreateSIPIpAccessControlListMappingParams) (*voiceml.SIPDomainMapping, error) {
+	f.aclMapCalls++
 	if f.createACLMapErr != nil {
 		return nil, f.createACLMapErr
 	}
@@ -244,6 +256,7 @@ func (f *fakeSIPDomains) ListAuthRegistrationsCredentialListMappings(context.Con
 	return &voiceml.SIPAuthDomainMappingList{Contents: f.existingRegMap, Page: voiceml.Page{NextPageURI: f.regMapNext}}, nil
 }
 func (f *fakeSIPDomains) CreateAuthRegistrationsCredentialListMapping(_ context.Context, _ string, p voiceml.CreateSIPCredentialListMappingParams) (*voiceml.SIPAuthDomainMapping, error) {
+	f.regMapCalls++
 	if f.createRegMapErr != nil {
 		return nil, f.createRegMapErr
 	}
@@ -301,8 +314,8 @@ func sampleSIPSource() fakeSIPSource {
 		acls:      []twapi.ApiV2010SipIpAccessControlList{{Sid: strp("ALold"), FriendlyName: strp("Office")}},
 		ips:       map[string][]twapi.ApiV2010SipIpAddress{"ALold": {{FriendlyName: strp("hq"), IpAddress: strp("203.0.113.4"), CidrPrefixLength: 32}}},
 		domains:   []twapi.ApiV2010SipDomain{{Sid: strp("SDold"), DomainName: strp("acme.vml.voice.tel")}},
-		credMaps:  map[string][]twapi.ApiV2010SipCredentialListMapping{"SDold": {{FriendlyName: strp("Phones")}}},
-		aclMaps:   map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SDold": {{FriendlyName: strp("Office")}}},
+		credMaps:  map[string][]twapi.ApiV2010SipCredentialListMapping{"SDold": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}},
+		aclMaps:   map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SDold": {{Sid: strp("ALold"), FriendlyName: strp("Office")}}},
 	}
 }
 
@@ -331,10 +344,10 @@ func TestMigrateSIP_FullGraph(t *testing.T) {
 		t.Errorf("domain not created: %+v", domains.created)
 	}
 	// Mappings must be re-pointed at the NEW VoiceML SIDs, not the Twilio ones.
-	if len(domains.credMaps) != 1 || domains.credMaps[0] != "CLnew" {
+	if len(domains.credMaps) != 1 || domains.credMaps[0] != "CLnew1" {
 		t.Errorf("cred-list mapping not remapped: %+v", domains.credMaps)
 	}
-	if len(domains.aclMaps) != 1 || domains.aclMaps[0] != "ALnew" {
+	if len(domains.aclMaps) != 1 || domains.aclMaps[0] != "ALnew1" {
 		t.Errorf("ACL mapping not remapped: %+v", domains.aclMaps)
 	}
 
@@ -658,7 +671,7 @@ func TestMigrateCredListMappings_VoiceMLListError(t *testing.T) {
 }
 
 func TestMigrateCredListMappings_NotMigrated(t *testing.T) {
-	src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{FriendlyName: strp("Phones")}}}}
+	src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}}}
 	r := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
 	if err := r.migrateCredListMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -669,10 +682,10 @@ func TestMigrateCredListMappings_NotMigrated(t *testing.T) {
 }
 
 func TestMigrateCredListMappings_AlreadyMapped(t *testing.T) {
-	src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{FriendlyName: strp("Phones")}}}}
+	src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}}}
 	domains := &fakeSIPDomains{existingCredMap: []voiceml.SIPDomainMapping{{Sid: strp("CLnew")}}}
 	r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-	r.credListByName["Phones"] = "CLnew"
+	r.credListSIDByOldSID["CLold"] = "CLnew"
 	if err := r.migrateCredListMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -682,9 +695,9 @@ func TestMigrateCredListMappings_AlreadyMapped(t *testing.T) {
 }
 
 func TestMigrateCredListMappings_DryRunPlanned(t *testing.T) {
-	src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{FriendlyName: strp("Phones")}}}}
+	src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}}}
 	r := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{DryRun: true})
-	r.credListByName["Phones"] = "CLnew"
+	r.credListSIDByOldSID["CLold"] = "CLnew"
 	if err := r.migrateCredListMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -694,10 +707,10 @@ func TestMigrateCredListMappings_DryRunPlanned(t *testing.T) {
 }
 
 func TestMigrateCredListMappings_CreateError(t *testing.T) {
-	src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{FriendlyName: strp("Phones")}}}}
+	src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}}}
 	domains := &fakeSIPDomains{createCredMapErr: errors.New("boom")}
 	r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-	r.credListByName["Phones"] = "CLnew"
+	r.credListSIDByOldSID["CLold"] = "CLnew"
 	if err := r.migrateCredListMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -723,7 +736,7 @@ func TestMigrateACLMappings_VoiceMLListError(t *testing.T) {
 }
 
 func TestMigrateACLMappings_NotMigrated(t *testing.T) {
-	src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{FriendlyName: strp("Office")}}}}
+	src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{Sid: strp("ALold"), FriendlyName: strp("Office")}}}}
 	r := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
 	if err := r.migrateACLMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -734,10 +747,10 @@ func TestMigrateACLMappings_NotMigrated(t *testing.T) {
 }
 
 func TestMigrateACLMappings_AlreadyMapped(t *testing.T) {
-	src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{FriendlyName: strp("Office")}}}}
+	src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{Sid: strp("ALold"), FriendlyName: strp("Office")}}}}
 	domains := &fakeSIPDomains{existingACLMap: []voiceml.SIPDomainMapping{{Sid: strp("ALnew")}}}
 	r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-	r.aclByName["Office"] = "ALnew"
+	r.aclSIDByOldSID["ALold"] = "ALnew"
 	if err := r.migrateACLMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -747,9 +760,9 @@ func TestMigrateACLMappings_AlreadyMapped(t *testing.T) {
 }
 
 func TestMigrateACLMappings_DryRunPlanned(t *testing.T) {
-	src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{FriendlyName: strp("Office")}}}}
+	src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{Sid: strp("ALold"), FriendlyName: strp("Office")}}}}
 	r := newRun(src, &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{DryRun: true})
-	r.aclByName["Office"] = "ALnew"
+	r.aclSIDByOldSID["ALold"] = "ALnew"
 	if err := r.migrateACLMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -759,10 +772,10 @@ func TestMigrateACLMappings_DryRunPlanned(t *testing.T) {
 }
 
 func TestMigrateACLMappings_CreateError(t *testing.T) {
-	src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{FriendlyName: strp("Office")}}}}
+	src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{Sid: strp("ALold"), FriendlyName: strp("Office")}}}}
 	domains := &fakeSIPDomains{createACLMapErr: errors.New("boom")}
 	r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-	r.aclByName["Office"] = "ALnew"
+	r.aclSIDByOldSID["ALold"] = "ALnew"
 	if err := r.migrateACLMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
@@ -897,8 +910,8 @@ func TestMigrateSIP_DryRunWithExistingDomainPlansMappings(t *testing.T) {
 		domains:   []twapi.ApiV2010SipDomain{{Sid: strp("SD1"), DomainName: strp("acme.vml.voice.tel")}},
 		credLists: []twapi.ApiV2010SipCredentialList{{Sid: strp("CL1"), FriendlyName: strp("Phones")}},
 		acls:      []twapi.ApiV2010SipIpAccessControlList{{Sid: strp("AL1"), FriendlyName: strp("Office")}},
-		credMaps:  map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{FriendlyName: strp("Phones")}}},
-		aclMaps:   map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{FriendlyName: strp("Office")}}},
+		credMaps:  map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{Sid: strp("CL1"), FriendlyName: strp("Phones")}}},
+		aclMaps:   map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{Sid: strp("AL1"), FriendlyName: strp("Office")}}},
 	}
 	domains := &fakeSIPDomains{existing: []voiceml.SIPDomain{{Sid: strp("SDx"), DomainName: strp("acme.vml.voice.tel")}}}
 	credLists := &fakeSIPCredLists{existing: []voiceml.SIPCredentialList{{Sid: strp("CLx"), FriendlyName: strp("Phones")}}}
@@ -1011,16 +1024,16 @@ func TestMigrateDomains_EmergencyCallerFallbacks(t *testing.T) {
 
 func TestMigrateCredListMappings_ReadsAuthCallsAndDeDuplicates(t *testing.T) {
 	src := fakeSIPSource{
-		credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{FriendlyName: strp("Phones")}}},
+		credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{Sid: strp("CLold1"), FriendlyName: strp("Phones")}}},
 		authCredMaps: map[string][]twapi.ApiV2010SipAuthCallsCredentialListMapping{"SD1": {
-			{FriendlyName: strp("Phones")},
-			{FriendlyName: strp("Teammates")},
+			{Sid: strp("CLold1"), FriendlyName: strp("Phones")},
+			{Sid: strp("CLold2"), FriendlyName: strp("Teammates")},
 		}},
 	}
 	domains := &fakeSIPDomains{}
 	r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-	r.credListByName["Phones"] = "CL1"
-	r.credListByName["Teammates"] = "CL2"
+	r.credListSIDByOldSID["CLold1"] = "CL1"
+	r.credListSIDByOldSID["CLold2"] = "CL2"
 
 	if err := r.migrateCredListMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -1032,16 +1045,16 @@ func TestMigrateCredListMappings_ReadsAuthCallsAndDeDuplicates(t *testing.T) {
 
 func TestMigrateACLMappings_ReadsAuthCallsAndDeDuplicates(t *testing.T) {
 	src := fakeSIPSource{
-		aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{FriendlyName: strp("Office")}}},
+		aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{Sid: strp("ALold1"), FriendlyName: strp("Office")}}},
 		authACLMaps: map[string][]twapi.ApiV2010SipAuthCallsIpAccessControlListMapping{"SD1": {
-			{FriendlyName: strp("Office")},
-			{FriendlyName: strp("Support")},
+			{Sid: strp("ALold1"), FriendlyName: strp("Office")},
+			{Sid: strp("ALold2"), FriendlyName: strp("Support")},
 		}},
 	}
 	domains := &fakeSIPDomains{}
 	r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-	r.aclByName["Office"] = "AL1"
-	r.aclByName["Support"] = "AL2"
+	r.aclSIDByOldSID["ALold1"] = "AL1"
+	r.aclSIDByOldSID["ALold2"] = "AL2"
 
 	if err := r.migrateACLMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 		t.Fatalf("migrate: %v", err)
@@ -1077,13 +1090,13 @@ func TestMigrateMappings_AuthListErrors(t *testing.T) {
 }
 
 func TestMigrateRegistrationsMappings(t *testing.T) {
-	regSource := func(name string) fakeSIPSource {
-		return fakeSIPSource{regMaps: map[string][]twapi.ApiV2010SipAuthRegistrationsCredentialListMapping{"SD1": {{FriendlyName: strp(name)}}}}
+	regSource := func(sid, name string) fakeSIPSource {
+		return fakeSIPSource{regMaps: map[string][]twapi.ApiV2010SipAuthRegistrationsCredentialListMapping{"SD1": {{Sid: strp(sid), FriendlyName: strp(name)}}}}
 	}
 	t.Run("created", func(t *testing.T) {
 		domains := &fakeSIPDomains{}
-		r := newRun(regSource("Phones"), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-		r.credListByName["Phones"] = "CL1"
+		r := newRun(regSource("CLold", "Phones"), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.credListSIDByOldSID["CLold"] = "CL1"
 		if err := r.migrateRegistrationsMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
@@ -1093,8 +1106,8 @@ func TestMigrateRegistrationsMappings(t *testing.T) {
 	})
 	t.Run("already registered", func(t *testing.T) {
 		domains := &fakeSIPDomains{existingRegMap: []voiceml.SIPAuthDomainMapping{{Sid: strp("CL1")}}}
-		r := newRun(regSource("Phones"), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-		r.credListByName["Phones"] = "CL1"
+		r := newRun(regSource("CLold", "Phones"), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.credListSIDByOldSID["CLold"] = "CL1"
 		if err := r.migrateRegistrationsMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
@@ -1103,18 +1116,18 @@ func TestMigrateRegistrationsMappings(t *testing.T) {
 		}
 	})
 	t.Run("missing credential list", func(t *testing.T) {
-		r := newRun(regSource("Phones"), &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r := newRun(regSource("CLmissing", "Phones"), &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
 		if err := r.migrateRegistrationsMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
-		if r.res.Count(StatusFailed) != 1 {
+		if r.res.Count(StatusFailed) != 1 || !strings.Contains(r.res.Items[0].Detail, "CLmissing") || !strings.Contains(r.res.Items[0].Detail, "Phones") {
 			t.Errorf("result=%+v", *r.res)
 		}
 	})
 	t.Run("dry run", func(t *testing.T) {
 		domains := &fakeSIPDomains{}
-		r := newRun(regSource("Phones"), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{DryRun: true})
-		r.credListByName["Phones"] = "CL1"
+		r := newRun(regSource("CLold", "Phones"), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{DryRun: true})
+		r.credListSIDByOldSID["CLold"] = "CL1"
 		if err := r.migrateRegistrationsMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
@@ -1124,8 +1137,8 @@ func TestMigrateRegistrationsMappings(t *testing.T) {
 	})
 	t.Run("create error", func(t *testing.T) {
 		domains := &fakeSIPDomains{createRegMapErr: errors.New("boom")}
-		r := newRun(regSource("Phones"), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-		r.credListByName["Phones"] = "CL1"
+		r := newRun(regSource("CLold", "Phones"), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.credListSIDByOldSID["CLold"] = "CL1"
 		if err := r.migrateRegistrationsMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
@@ -1135,8 +1148,8 @@ func TestMigrateRegistrationsMappings(t *testing.T) {
 	})
 	t.Run("already associated 21231", func(t *testing.T) {
 		domains := &fakeSIPDomains{createRegMapErr: &voiceml.APIError{StatusCode: http.StatusBadRequest, Code: 21231, Message: "already associated"}}
-		r := newRun(regSource("Phones"), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-		r.credListByName["Phones"] = "CL1"
+		r := newRun(regSource("CLold", "Phones"), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.credListSIDByOldSID["CLold"] = "CL1"
 		if err := r.migrateRegistrationsMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
@@ -1145,7 +1158,7 @@ func TestMigrateRegistrationsMappings(t *testing.T) {
 		}
 	})
 	t.Run("destination list error", func(t *testing.T) {
-		r := newRun(regSource("Phones"), &fakeSIPDomains{listRegMapErr: errors.New("boom")}, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r := newRun(regSource("CLold", "Phones"), &fakeSIPDomains{listRegMapErr: errors.New("boom")}, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
 		if err := r.migrateRegistrationsMappings("SD1", "acme.vml.voice.tel", "SDnew"); err == nil {
 			t.Error("expected destination list error")
 		}
@@ -1156,9 +1169,9 @@ func TestMigrateMappings_AlreadyAssociatedIsSkip(t *testing.T) {
 	conflict := &voiceml.APIError{StatusCode: http.StatusBadRequest, Code: 21231, Message: "already associated"}
 	t.Run("credential list", func(t *testing.T) {
 		domains := &fakeSIPDomains{createCredMapErr: conflict}
-		src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{FriendlyName: strp("Phones")}}}}
+		src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}}}
 		r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-		r.credListByName["Phones"] = "CL1"
+		r.credListSIDByOldSID["CLold"] = "CL1"
 		if err := r.migrateCredListMappings("SD1", "acme", "SDnew"); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
@@ -1168,9 +1181,9 @@ func TestMigrateMappings_AlreadyAssociatedIsSkip(t *testing.T) {
 	})
 	t.Run("ip acl", func(t *testing.T) {
 		domains := &fakeSIPDomains{createACLMapErr: conflict}
-		src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{FriendlyName: strp("Office")}}}}
+		src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{Sid: strp("ALold"), FriendlyName: strp("Office")}}}}
 		r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
-		r.aclByName["Office"] = "AL1"
+		r.aclSIDByOldSID["ALold"] = "AL1"
 		if err := r.migrateACLMappings("SD1", "acme", "SDnew"); err != nil {
 			t.Fatalf("migrate: %v", err)
 		}
@@ -1323,5 +1336,461 @@ func TestMigrateMappings_PropagatesRegistrationsError(t *testing.T) {
 	r.domainBySID["acme.vml.voice.tel"] = "SDnew"
 	if err := r.migrateMappings(); err == nil {
 		t.Error("expected registrations mapping error")
+	}
+}
+
+func TestMigrateSIP_DuplicateCredListNamesBridgeBySourceSID(t *testing.T) {
+	baseSource := func() fakeSIPSource {
+		return fakeSIPSource{
+			credLists: []twapi.ApiV2010SipCredentialList{
+				{Sid: strp("CLold1"), FriendlyName: strp("Phones")},
+				{Sid: strp("CLold2"), FriendlyName: strp("Phones")},
+			},
+			creds: map[string][]twapi.ApiV2010SipCredential{
+				"CLold1": {{Username: strp("u1")}},
+				"CLold2": {{Username: strp("u2")}},
+			},
+			domains:  []twapi.ApiV2010SipDomain{{Sid: strp("SDold"), DomainName: strp("acme.vml.voice.tel")}},
+			credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SDold": {{Sid: strp("CLold1"), FriendlyName: strp("Phones")}, {Sid: strp("CLold2"), FriendlyName: strp("Phones")}}},
+		}
+	}
+
+	t.Run("both created on VoiceML", func(t *testing.T) {
+		domains, credLists, acls := &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}
+		res, err := migrateSIP(context.Background(), baseSource(), domains, credLists, acls, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+		if err != nil {
+			t.Fatalf("migrateSIP: %v", err)
+		}
+		if len(credLists.created) != 2 {
+			t.Fatalf("expected 2 credential lists created, got %+v", credLists.created)
+		}
+		if len(domains.credMaps) != 2 || domains.credMaps[0] != "CLnew1" || domains.credMaps[1] != "CLnew2" {
+			t.Errorf("mappings collapsed or mis-pointed: %+v", domains.credMaps)
+		}
+		if len(credLists.credentialListID) != 2 || credLists.credentialListID[0] != "CLnew1" || credLists.credentialListID[1] != "CLnew2" {
+			t.Errorf("credentials not placed into matching lists: %+v", credLists.credentialListID)
+		}
+		if res.Count(StatusFailed) != 0 {
+			t.Errorf("unexpected failures: %+v", res.Items)
+		}
+	})
+
+	t.Run("both pre-existing on VoiceML pair one-to-one", func(t *testing.T) {
+		domains := &fakeSIPDomains{}
+		credLists := &fakeSIPCredLists{existing: []voiceml.SIPCredentialList{
+			{Sid: strp("CLvmA"), FriendlyName: strp("Phones")},
+			{Sid: strp("CLvmB"), FriendlyName: strp("Phones")},
+		}}
+		_, err := migrateSIP(context.Background(), baseSource(), domains, credLists, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+		if err != nil {
+			t.Fatalf("migrateSIP: %v", err)
+		}
+		if len(credLists.created) != 0 {
+			t.Errorf("should not create duplicate-named lists when two already exist: %+v", credLists.created)
+		}
+		if len(domains.credMaps) != 2 || domains.credMaps[0] != "CLvmA" || domains.credMaps[1] != "CLvmB" {
+			t.Errorf("pre-existing duplicate-named lists not paired 1-to-1: %+v", domains.credMaps)
+		}
+		if len(credLists.credentialListID) != 2 || credLists.credentialListID[0] != "CLvmA" || credLists.credentialListID[1] != "CLvmB" {
+			t.Errorf("credentials not routed to paired pre-existing lists: %+v", credLists.credentialListID)
+		}
+	})
+
+	t.Run("one pre-existing one new and mapping order independent of name", func(t *testing.T) {
+		src := baseSource()
+		src.domains = append(src.domains, twapi.ApiV2010SipDomain{Sid: strp("SDold2"), DomainName: strp("two.vml.voice.tel")})
+		// Refer to CLold2 before CLold1 on domain one, and only CLold2 on domain two.
+		src.credMaps["SDold"] = []twapi.ApiV2010SipCredentialListMapping{
+			{Sid: strp("CLold2"), FriendlyName: strp("Phones")},
+			{Sid: strp("CLold1"), FriendlyName: strp("Phones")},
+		}
+		src.credMaps["SDold2"] = []twapi.ApiV2010SipCredentialListMapping{
+			{Sid: strp("CLold2"), FriendlyName: strp("Phones")},
+		}
+		domains := &fakeSIPDomains{}
+		credLists := &fakeSIPCredLists{existing: []voiceml.SIPCredentialList{{Sid: strp("CLvmA"), FriendlyName: strp("Phones")}}}
+		_, err := migrateSIP(context.Background(), src, domains, credLists, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+		if err != nil {
+			t.Fatalf("migrateSIP: %v", err)
+		}
+		if len(credLists.created) != 1 {
+			t.Fatalf("expected only one new list created, got %+v", credLists.created)
+		}
+		want := []string{"CLnew1", "CLvmA", "CLnew1"}
+		if fmt.Sprint(domains.credMaps) != fmt.Sprint(want) {
+			t.Errorf("cred maps=%v want %v", domains.credMaps, want)
+		}
+	})
+
+	t.Run("pre-existing VoiceML queue exhausted falls back to create", func(t *testing.T) {
+		// Three same-named Twilio lists against one pre-existing VoiceML list:
+		// first consumes the pre-existing list, next two create new lists.
+		src := baseSource()
+		src.credLists = append(src.credLists, twapi.ApiV2010SipCredentialList{Sid: strp("CLold3"), FriendlyName: strp("Phones")})
+		src.creds["CLold3"] = []twapi.ApiV2010SipCredential{{Username: strp("u3")}}
+		src.credMaps["SDold"] = append(src.credMaps["SDold"], twapi.ApiV2010SipCredentialListMapping{Sid: strp("CLold3"), FriendlyName: strp("Phones")})
+		domains := &fakeSIPDomains{}
+		credLists := &fakeSIPCredLists{existing: []voiceml.SIPCredentialList{{Sid: strp("CLvmA"), FriendlyName: strp("Phones")}}}
+		_, err := migrateSIP(context.Background(), src, domains, credLists, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+		if err != nil {
+			t.Fatalf("migrateSIP: %v", err)
+		}
+		if len(credLists.created) != 2 || credLists.created[0] != "Phones" || credLists.created[1] != "Phones" {
+			t.Fatalf("expected 2 new lists created, got %+v", credLists.created)
+		}
+		wantIDs := []string{"CLvmA", "CLnew1", "CLnew2"}
+		if fmt.Sprint(credLists.credentialListID) != fmt.Sprint(wantIDs) {
+			t.Errorf("credential target lists=%v want %v", credLists.credentialListID, wantIDs)
+		}
+		if fmt.Sprint(domains.credMaps) != fmt.Sprint(wantIDs) {
+			t.Errorf("mapped lists=%v want %v", domains.credMaps, wantIDs)
+		}
+	})
+}
+
+func TestMigrateSIP_DuplicateACLNamesBridgeBySourceSID(t *testing.T) {
+	baseSource := func() fakeSIPSource {
+		return fakeSIPSource{
+			acls: []twapi.ApiV2010SipIpAccessControlList{
+				{Sid: strp("ALold1"), FriendlyName: strp("Office")},
+				{Sid: strp("ALold2"), FriendlyName: strp("Office")},
+			},
+			ips: map[string][]twapi.ApiV2010SipIpAddress{
+				"ALold1": {{IpAddress: strp("203.0.113.1")}},
+				"ALold2": {{IpAddress: strp("203.0.113.2")}},
+			},
+			domains: []twapi.ApiV2010SipDomain{{Sid: strp("SDold"), DomainName: strp("acme.vml.voice.tel")}},
+			aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SDold": {
+				{Sid: strp("ALold1"), FriendlyName: strp("Office")},
+				{Sid: strp("ALold2"), FriendlyName: strp("Office")},
+			}},
+		}
+	}
+
+	t.Run("both created on VoiceML", func(t *testing.T) {
+		domains, credLists, acls := &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}
+		res, err := migrateSIP(context.Background(), baseSource(), domains, credLists, acls, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+		if err != nil {
+			t.Fatalf("migrateSIP: %v", err)
+		}
+		if len(acls.created) != 2 {
+			t.Fatalf("expected 2 ACLs created, got %+v", acls.created)
+		}
+		if len(domains.aclMaps) != 2 || domains.aclMaps[0] != "ALnew1" || domains.aclMaps[1] != "ALnew2" {
+			t.Errorf("ACL mappings collapsed or mis-pointed: %+v", domains.aclMaps)
+		}
+		if len(acls.ipListID) != 2 || acls.ipListID[0] != "ALnew1" || acls.ipListID[1] != "ALnew2" {
+			t.Errorf("IPs not placed into matching ACLs: %+v", acls.ipListID)
+		}
+		if res.Count(StatusFailed) != 0 {
+			t.Errorf("unexpected failures: %+v", res.Items)
+		}
+	})
+
+	t.Run("both pre-existing on VoiceML pair one-to-one", func(t *testing.T) {
+		domains := &fakeSIPDomains{}
+		acls := &fakeSIPACLs{existing: []voiceml.SIPIpAccessControlList{
+			{Sid: strp("ALvmA"), FriendlyName: strp("Office")},
+			{Sid: strp("ALvmB"), FriendlyName: strp("Office")},
+		}}
+		_, err := migrateSIP(context.Background(), baseSource(), domains, &fakeSIPCredLists{}, acls, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+		if err != nil {
+			t.Fatalf("migrateSIP: %v", err)
+		}
+		if len(acls.created) != 0 {
+			t.Errorf("should not create duplicate-named ACLs when two already exist: %+v", acls.created)
+		}
+		if len(domains.aclMaps) != 2 || domains.aclMaps[0] != "ALvmA" || domains.aclMaps[1] != "ALvmB" {
+			t.Errorf("pre-existing duplicate-named ACLs not paired 1-to-1: %+v", domains.aclMaps)
+		}
+		if len(acls.ipListID) != 2 || acls.ipListID[0] != "ALvmA" || acls.ipListID[1] != "ALvmB" {
+			t.Errorf("IPs not routed to paired pre-existing ACLs: %+v", acls.ipListID)
+		}
+	})
+
+	t.Run("one pre-existing one new and mapping order independent of name", func(t *testing.T) {
+		src := baseSource()
+		// Reference ALold2 before ALold1 on the domain.
+		src.aclMaps["SDold"] = []twapi.ApiV2010SipIpAccessControlListMapping{
+			{Sid: strp("ALold2"), FriendlyName: strp("Office")},
+			{Sid: strp("ALold1"), FriendlyName: strp("Office")},
+		}
+		domains := &fakeSIPDomains{}
+		acls := &fakeSIPACLs{existing: []voiceml.SIPIpAccessControlList{{Sid: strp("ALvmA"), FriendlyName: strp("Office")}}}
+		_, err := migrateSIP(context.Background(), src, domains, &fakeSIPCredLists{}, acls, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+		if err != nil {
+			t.Fatalf("migrateSIP: %v", err)
+		}
+		if len(acls.created) != 1 {
+			t.Fatalf("expected only one new ACL created, got %+v", acls.created)
+		}
+		want := []string{"ALnew1", "ALvmA"}
+		if fmt.Sprint(domains.aclMaps) != fmt.Sprint(want) {
+			t.Errorf("acl maps=%v want %v", domains.aclMaps, want)
+		}
+	})
+}
+
+func TestMigrateRegistrationsMappings_DuplicateFriendlyNamesResolvedBySID(t *testing.T) {
+	src := fakeSIPSource{regMaps: map[string][]twapi.ApiV2010SipAuthRegistrationsCredentialListMapping{"SD1": {
+		{Sid: strp("CLold2"), FriendlyName: strp("Phones")},
+		{Sid: strp("CLold1"), FriendlyName: strp("Phones")},
+		{Sid: strp("CLold2"), FriendlyName: strp("Phones")}, // duplicate source SID collapses
+	}}}
+	domains := &fakeSIPDomains{}
+	r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+	// Seed in the opposite order of source mappings so a name-keyed lookup or
+	// positional pairing would produce the wrong result.
+	r.credListSIDByOldSID["CLold1"] = "CLvm1"
+	r.credListSIDByOldSID["CLold2"] = "CLvm2"
+
+	if err := r.migrateRegistrationsMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	want := []string{"CLvm2", "CLvm1"}
+	if fmt.Sprint(domains.regMaps) != fmt.Sprint(want) {
+		t.Errorf("reg maps=%v want %v", domains.regMaps, want)
+	}
+	if domains.regMapCalls != 2 || r.res.Count(StatusCreated) != 2 {
+		t.Errorf("expected exactly 2 create calls and 2 created items, got calls=%d result=%+v", domains.regMapCalls, r.res.Items)
+	}
+	id := r.res.Items[0].ID
+	if !strings.Contains(id, "Phones") || !strings.Contains(id, "CLold2") || !strings.Contains(id, "acme.vml.voice.tel") {
+		t.Errorf("ID should carry friendly name, source SID and domain: %q", id)
+	}
+}
+
+func TestMigrateCredListMappings_BaseAndAuthCallsSameSID(t *testing.T) {
+	makeSource := func() fakeSIPSource {
+		return fakeSIPSource{
+			credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {
+				{Sid: strp("CLold1"), FriendlyName: strp("Phones")},
+			}},
+			authCredMaps: map[string][]twapi.ApiV2010SipAuthCallsCredentialListMapping{"SD1": {
+				{Sid: strp("CLold1"), FriendlyName: strp("Phones")}, // same association on Auth/Calls
+				{Sid: strp("CLold2"), FriendlyName: strp("Phones")}, // distinct list sharing friendly name
+			}},
+		}
+	}
+
+	t.Run("dedups shared SID but keeps distinct SIDs with same name", func(t *testing.T) {
+		domains := &fakeSIPDomains{}
+		r := newRun(makeSource(), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.credListSIDByOldSID["CLold1"] = "CLvm1"
+		r.credListSIDByOldSID["CLold2"] = "CLvm2"
+		if err := r.migrateCredListMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if fmt.Sprint(domains.credMaps) != fmt.Sprint([]string{"CLvm1", "CLvm2"}) || domains.credMapCalls != 2 {
+			t.Errorf("cred maps=%v calls=%d", domains.credMaps, domains.credMapCalls)
+		}
+	})
+
+	t.Run("single shared SID creates one mapping", func(t *testing.T) {
+		src := makeSource()
+		src.authCredMaps["SD1"] = src.authCredMaps["SD1"][:1]
+		domains := &fakeSIPDomains{}
+		r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.credListSIDByOldSID["CLold1"] = "CLvm1"
+		if err := r.migrateCredListMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if len(domains.credMaps) != 1 || domains.credMapCalls != 1 {
+			t.Errorf("cred maps=%v calls=%d", domains.credMaps, domains.credMapCalls)
+		}
+	})
+
+	t.Run("skips cleanly when already mapped on VoiceML", func(t *testing.T) {
+		src := makeSource()
+		src.authCredMaps["SD1"] = src.authCredMaps["SD1"][:1]
+		domains := &fakeSIPDomains{existingCredMap: []voiceml.SIPDomainMapping{{Sid: strp("CLvm1")}}}
+		r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.credListSIDByOldSID["CLold1"] = "CLvm1"
+		if err := r.migrateCredListMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if len(r.res.Items) != 1 || r.res.Count(StatusSkipped) != 1 || domains.credMapCalls != 0 {
+			t.Errorf("expected one skipped item and no create, got calls=%d items=%+v", domains.credMapCalls, r.res.Items)
+		}
+	})
+
+	t.Run("handles 21231 already associated once for shared SID", func(t *testing.T) {
+		src := makeSource()
+		src.authCredMaps["SD1"] = src.authCredMaps["SD1"][:1]
+		domains := &fakeSIPDomains{createCredMapErr: &voiceml.APIError{StatusCode: http.StatusBadRequest, Code: 21231, Message: "already associated"}}
+		r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.credListSIDByOldSID["CLold1"] = "CLvm1"
+		if err := r.migrateCredListMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if len(r.res.Items) != 1 || r.res.Count(StatusSkipped) != 1 || domains.credMapCalls != 1 {
+			t.Errorf("expected one 21231 skipped item from one create call, got calls=%d items=%+v", domains.credMapCalls, r.res.Items)
+		}
+	})
+}
+
+func TestMigrateACLMappings_BaseAndAuthCallsSameSID(t *testing.T) {
+	makeSource := func() fakeSIPSource {
+		return fakeSIPSource{
+			aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {
+				{Sid: strp("ALold1"), FriendlyName: strp("Office")},
+			}},
+			authACLMaps: map[string][]twapi.ApiV2010SipAuthCallsIpAccessControlListMapping{"SD1": {
+				{Sid: strp("ALold1"), FriendlyName: strp("Office")}, // same association on Auth/Calls
+				{Sid: strp("ALold2"), FriendlyName: strp("Office")}, // distinct ACL sharing friendly name
+			}},
+		}
+	}
+
+	t.Run("dedups shared SID but keeps distinct SIDs with same name", func(t *testing.T) {
+		domains := &fakeSIPDomains{}
+		r := newRun(makeSource(), domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.aclSIDByOldSID["ALold1"] = "ALvm1"
+		r.aclSIDByOldSID["ALold2"] = "ALvm2"
+		if err := r.migrateACLMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if fmt.Sprint(domains.aclMaps) != fmt.Sprint([]string{"ALvm1", "ALvm2"}) || domains.aclMapCalls != 2 {
+			t.Errorf("acl maps=%v calls=%d", domains.aclMaps, domains.aclMapCalls)
+		}
+	})
+
+	t.Run("skips cleanly when already mapped on VoiceML", func(t *testing.T) {
+		src := makeSource()
+		src.authACLMaps["SD1"] = src.authACLMaps["SD1"][:1]
+		domains := &fakeSIPDomains{existingACLMap: []voiceml.SIPDomainMapping{{Sid: strp("ALvm1")}}}
+		r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.aclSIDByOldSID["ALold1"] = "ALvm1"
+		if err := r.migrateACLMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if len(r.res.Items) != 1 || r.res.Count(StatusSkipped) != 1 || domains.aclMapCalls != 0 {
+			t.Errorf("expected one skipped item and no create, got calls=%d items=%+v", domains.aclMapCalls, r.res.Items)
+		}
+	})
+
+	t.Run("handles 21231 already associated once for shared SID", func(t *testing.T) {
+		src := makeSource()
+		src.authACLMaps["SD1"] = src.authACLMaps["SD1"][:1]
+		domains := &fakeSIPDomains{createACLMapErr: &voiceml.APIError{StatusCode: http.StatusBadRequest, Code: 21231, Message: "already associated"}}
+		r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.aclSIDByOldSID["ALold1"] = "ALvm1"
+		if err := r.migrateACLMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if len(r.res.Items) != 1 || r.res.Count(StatusSkipped) != 1 || domains.aclMapCalls != 1 {
+			t.Errorf("expected one 21231 skipped item from one create call, got calls=%d items=%+v", domains.aclMapCalls, r.res.Items)
+		}
+	})
+}
+
+func TestSIPMappings_UnresolvableSourceListSID(t *testing.T) {
+	t.Run("credential list mappings report failed and never create wrong list", func(t *testing.T) {
+		src := fakeSIPSource{credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {
+			{Sid: strp("CLmissing"), FriendlyName: strp("Phones")}, // name matches a migrated list, SID does not
+			{Sid: strp("CLempty"), FriendlyName: strp("Ghost")},    // recorded with empty target SID
+			{Sid: strp("CLnoName")},                                // missing friendly name still reports SID
+			{Sid: strp("CLknown"), FriendlyName: strp("Phones")},
+		}}}
+		domains := &fakeSIPDomains{}
+		r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.credListSIDByOldSID["CLempty"] = ""
+		r.credListSIDByOldSID["CLknown"] = "CLvm1"
+
+		if err := r.migrateCredListMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if r.res.Count(StatusFailed) != 3 || r.res.Count(StatusCreated) != 1 {
+			t.Fatalf("expected 3 failed and 1 created, got %+v", r.res.Items)
+		}
+		if fmt.Sprint(domains.credMaps) != fmt.Sprint([]string{"CLvm1"}) || domains.credMapCalls != 1 {
+			t.Errorf("wrong-list create attempted: maps=%v calls=%d", domains.credMaps, domains.credMapCalls)
+		}
+		if it := r.res.Items[0]; !strings.Contains(it.Detail, "CLmissing") || !strings.Contains(it.Detail, "Phones") || !strings.Contains(it.ID, "CLmissing") {
+			t.Errorf("item 0 missing clear detail: %+v", it)
+		}
+		if it := r.res.Items[1]; !strings.Contains(it.Detail, "CLempty") || it.Status != StatusFailed {
+			t.Errorf("item 1 missing clear detail: %+v", it)
+		}
+		if it := r.res.Items[2]; it.ID != "cred-list-mapping CLnoName -> acme.vml.voice.tel" || !strings.Contains(it.Detail, "CLnoName") {
+			t.Errorf("item 2 ID/detail=%+v", it)
+		}
+	})
+
+	t.Run("acl mappings report failed and never create wrong list", func(t *testing.T) {
+		src := fakeSIPSource{aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {
+			{Sid: strp("ALmissing"), FriendlyName: strp("Office")},
+			{Sid: strp("ALempty"), FriendlyName: strp("Ghost")},
+			{Sid: strp("ALnoName")},
+			{Sid: strp("ALknown"), FriendlyName: strp("Office")},
+		}}}
+		domains := &fakeSIPDomains{}
+		r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.aclSIDByOldSID["ALempty"] = ""
+		r.aclSIDByOldSID["ALknown"] = "ALvm1"
+
+		if err := r.migrateACLMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if r.res.Count(StatusFailed) != 3 || r.res.Count(StatusCreated) != 1 {
+			t.Fatalf("expected 3 failed and 1 created, got %+v", r.res.Items)
+		}
+		if fmt.Sprint(domains.aclMaps) != fmt.Sprint([]string{"ALvm1"}) || domains.aclMapCalls != 1 {
+			t.Errorf("wrong-list create attempted: maps=%v calls=%d", domains.aclMaps, domains.aclMapCalls)
+		}
+		if it := r.res.Items[0]; !strings.Contains(it.Detail, "ALmissing") || !strings.Contains(it.Detail, "Office") {
+			t.Errorf("item 0 missing clear detail: %+v", it)
+		}
+		if it := r.res.Items[2]; it.ID != "ip-acl-mapping ALnoName -> acme.vml.voice.tel" {
+			t.Errorf("item 2 ID=%q", it.ID)
+		}
+	})
+
+	t.Run("registration mappings report failed and never create wrong list", func(t *testing.T) {
+		src := fakeSIPSource{regMaps: map[string][]twapi.ApiV2010SipAuthRegistrationsCredentialListMapping{"SD1": {
+			{Sid: strp("CLmissing"), FriendlyName: strp("Phones")},
+			{Sid: strp("CLempty"), FriendlyName: strp("Ghost")},
+			{Sid: strp("CLknown"), FriendlyName: strp("Phones")},
+		}}}
+		domains := &fakeSIPDomains{}
+		r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.credListSIDByOldSID["CLempty"] = ""
+		r.credListSIDByOldSID["CLknown"] = "CLvm1"
+
+		if err := r.migrateRegistrationsMappings("SD1", "acme.vml.voice.tel", "SDnew"); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if r.res.Count(StatusFailed) != 2 || r.res.Count(StatusCreated) != 1 {
+			t.Fatalf("expected 2 failed and 1 created, got %+v", r.res.Items)
+		}
+		if fmt.Sprint(domains.regMaps) != fmt.Sprint([]string{"CLvm1"}) || domains.regMapCalls != 1 {
+			t.Errorf("wrong-list registration attempted: maps=%v calls=%d", domains.regMaps, domains.regMapCalls)
+		}
+		if it := r.res.Items[0]; !strings.Contains(it.Detail, "CLmissing") || !strings.Contains(it.Detail, "Phones") {
+			t.Errorf("item 0 missing clear detail: %+v", it)
+		}
+	})
+}
+
+func TestMigrateSIP_SourceListsWithoutSIDDoNotPopulateEmptySIDBridge(t *testing.T) {
+	src := fakeSIPSource{
+		credLists: []twapi.ApiV2010SipCredentialList{{FriendlyName: strp("Phones")}},
+		acls:      []twapi.ApiV2010SipIpAccessControlList{{FriendlyName: strp("Office")}},
+		domains:   []twapi.ApiV2010SipDomain{{Sid: strp("SDold"), DomainName: strp("acme.vml.voice.tel")}},
+		credMaps:  map[string][]twapi.ApiV2010SipCredentialListMapping{"SDold": {{FriendlyName: strp("Phones")}}},
+		aclMaps:   map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SDold": {{FriendlyName: strp("Office")}}},
+	}
+	domains, credLists, acls := &fakeSIPDomains{}, &fakeSIPCredLists{}, &fakeSIPACLs{}
+	_, err := migrateSIP(context.Background(), src, domains, credLists, acls, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+	if err != nil {
+		t.Fatalf("migrateSIP: %v", err)
+	}
+	// Lists themselves are created, but a mapping lacking a source list SID must
+	// not silently bind to whichever list happened to be created last.
+	if len(credLists.created) != 1 || len(acls.created) != 1 {
+		t.Fatalf("lists should still be created: %+v / %+v", credLists.created, acls.created)
+	}
+	if len(domains.credMaps) != 0 || len(domains.aclMaps) != 0 {
+		t.Errorf("mapping with empty source SID must not be bridged: cred=%v acl=%v", domains.credMaps, domains.aclMaps)
 	}
 }

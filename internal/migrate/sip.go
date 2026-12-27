@@ -82,8 +82,8 @@ func (SIP) Migrate(ctx context.Context, c *Clients, opts Options) (Result, error
 }
 
 // sipRun carries the shared state for one SIP migration: the accumulating
-// result, the source/dest handles, and the friendly-name→new-SID maps used to
-// re-point mappings at the freshly created VoiceML resources.
+// result, the source/dest handles, and the source-list-SID→VoiceML-list-SID maps
+// used to re-point domain mappings at the matching VoiceML resources.
 type sipRun struct {
 	ctx       context.Context
 	src       sipSource
@@ -96,9 +96,9 @@ type sipRun struct {
 	opts      Options
 	res       *Result
 
-	credListByName map[string]string // friendly name → new VoiceML cred-list SID
-	aclByName      map[string]string // friendly name → new VoiceML ACL SID
-	domainBySID    map[string]string // VoiceML domain name → new VoiceML domain SID
+	credListSIDByOldSID map[string]string // Twilio cred-list SID → VoiceML cred-list SID
+	aclSIDByOldSID      map[string]string // Twilio ACL SID → VoiceML ACL SID
+	domainBySID         map[string]string // VoiceML domain name → new VoiceML domain SID
 }
 
 func migrateSIP(ctx context.Context, src sipSource, domains sipDomainsDest, credLists sipCredListsDest, acls sipACLsDest, pager sipPager, phoneSrc phoneSource, phoneDst phoneDest, opts Options) (Result, error) {
@@ -106,9 +106,9 @@ func migrateSIP(ctx context.Context, src sipSource, domains sipDomainsDest, cred
 	r := &sipRun{
 		ctx: ctx, src: src, domains: domains, credLists: credLists, acls: acls, pager: pager,
 		phoneSrc: phoneSrc, phoneDst: phoneDst, opts: opts, res: &res,
-		credListByName: map[string]string{},
-		aclByName:      map[string]string{},
-		domainBySID:    map[string]string{},
+		credListSIDByOldSID: map[string]string{},
+		aclSIDByOldSID:      map[string]string{},
+		domainBySID:         map[string]string{},
 	}
 
 	if err := r.migrateCredentialLists(); err != nil {
@@ -131,9 +131,10 @@ func (r *sipRun) add(id string, status ItemStatus, detail string) {
 	r.res.Items = append(r.res.Items, ItemResult{ID: id, Status: status, Detail: detail})
 }
 
-// migrateCredentialLists creates each credential list (idempotent by friendly
-// name), records the name→new-SID map, then migrates each list's credentials
-// with freshly generated passwords.
+// migrateCredentialLists creates each credential list (matched by friendly
+// name against queues of pre-existing VoiceML lists so duplicate friendly
+// names pair 1-to-1), records the source SID→VoiceML SID map, then migrates
+// each list's credentials with freshly generated passwords.
 func (r *sipRun) migrateCredentialLists() error {
 	lists, err := r.src.ListSipCredentialList(&twapi.ListSipCredentialListParams{})
 	if err != nil {
@@ -143,18 +144,20 @@ func (r *sipRun) migrateCredentialLists() error {
 	if err != nil {
 		return fmt.Errorf("list VoiceML SIP credential lists: %w", err)
 	}
+	availByName := make(map[string][]string, len(existing))
 	for _, l := range existing {
-		r.credListByName[deref(l.FriendlyName)] = deref(l.Sid)
+		name := deref(l.FriendlyName)
+		availByName[name] = append(availByName[name], deref(l.Sid))
 	}
 
 	for _, l := range lists {
 		name := deref(l.FriendlyName)
-		newSID, ok := r.credListByName[name]
+		newSID := popQueuedSID(availByName, name)
 		switch {
 		case name == "":
 			r.add("credential-list", StatusFailed, "source credential list has no friendly_name")
 			continue
-		case ok:
+		case newSID != "":
 			r.add("credential-list "+name, StatusSkipped, "already present on VoiceML")
 		case r.opts.DryRun:
 			r.add("credential-list "+name, StatusPlanned, "")
@@ -165,13 +168,15 @@ func (r *sipRun) migrateCredentialLists() error {
 				continue
 			}
 			newSID = deref(created.Sid)
-			r.credListByName[name] = newSID
 			r.add("credential-list "+name, StatusCreated, "")
 		}
 
 		// Migrate the credentials in this Twilio list into the corresponding
 		// VoiceML list (newSID), when we have one.
 		if newSID != "" {
+			if oldSID := deref(l.Sid); oldSID != "" {
+				r.credListSIDByOldSID[oldSID] = newSID
+			}
 			if err := r.migrateCredentials(deref(l.Sid), name, newSID); err != nil {
 				return err
 			}
@@ -179,6 +184,15 @@ func (r *sipRun) migrateCredentialLists() error {
 	}
 
 	return nil
+}
+
+func popQueuedSID(queues map[string][]string, name string) string {
+	q := queues[name]
+	if len(q) == 0 {
+		return ""
+	}
+	queues[name] = q[1:]
+	return q[0]
 }
 
 // migrateCredentials copies the usernames from a Twilio credential list into the
@@ -228,8 +242,10 @@ func (r *sipRun) migrateCredentials(twilioListSid, twilioListLabel, voicemlListS
 	return nil
 }
 
-// migrateAccessControlLists creates each IP ACL (idempotent by friendly name),
-// records the name→new-SID map, then migrates each ACL's IP addresses.
+// migrateAccessControlLists creates each IP ACL (matched by friendly name
+// against queues of pre-existing VoiceML ACLs so duplicate friendly names pair
+// 1-to-1), records the source SID→VoiceML SID map, then migrates each ACL's IP
+// addresses.
 func (r *sipRun) migrateAccessControlLists() error {
 	acls, err := r.src.ListSipIpAccessControlList(&twapi.ListSipIpAccessControlListParams{})
 	if err != nil {
@@ -239,18 +255,20 @@ func (r *sipRun) migrateAccessControlLists() error {
 	if err != nil {
 		return fmt.Errorf("list VoiceML SIP IP ACLs: %w", err)
 	}
+	availByName := make(map[string][]string, len(existing))
 	for _, a := range existing {
-		r.aclByName[deref(a.FriendlyName)] = deref(a.Sid)
+		name := deref(a.FriendlyName)
+		availByName[name] = append(availByName[name], deref(a.Sid))
 	}
 
 	for _, a := range acls {
 		name := deref(a.FriendlyName)
-		newSID, ok := r.aclByName[name]
+		newSID := popQueuedSID(availByName, name)
 		switch {
 		case name == "":
 			r.add("ip-acl", StatusFailed, "source IP ACL has no friendly_name")
 			continue
-		case ok:
+		case newSID != "":
 			r.add("ip-acl "+name, StatusSkipped, "already present on VoiceML")
 		case r.opts.DryRun:
 			r.add("ip-acl "+name, StatusPlanned, "")
@@ -261,11 +279,13 @@ func (r *sipRun) migrateAccessControlLists() error {
 				continue
 			}
 			newSID = deref(created.Sid)
-			r.aclByName[name] = newSID
 			r.add("ip-acl "+name, StatusCreated, "")
 		}
 
 		if newSID != "" {
+			if oldSID := deref(a.Sid); oldSID != "" {
+				r.aclSIDByOldSID[oldSID] = newSID
+			}
 			if err := r.migrateIPAddresses(deref(a.Sid), name, newSID); err != nil {
 				return err
 			}
@@ -430,8 +450,8 @@ func (r *sipRun) emergencyCallerSIDMap() (map[string]string, error) {
 }
 
 // migrateMappings re-creates each domain's credential-list and IP-ACL mappings,
-// re-pointing them at the freshly created VoiceML resources (matched by the
-// friendly names captured earlier).
+// re-pointing them at the VoiceML lists matched or created for the source lists
+// (bridged by source list SID).
 func (r *sipRun) migrateMappings() error {
 	domains, err := r.src.ListSipDomain(&twapi.ListSipDomainParams{})
 	if err != nil {
@@ -462,17 +482,35 @@ func (r *sipRun) migrateMappings() error {
 	return nil
 }
 
-func uniqueMappingNames[T any](maps []T, name func(T) string) []string {
-	seen := make(map[string]bool, len(maps))
-	names := make([]string, 0, len(maps))
-	for _, m := range maps {
-		n := name(m)
-		if !seen[n] {
-			seen[n] = true
-			names = append(names, n)
-		}
+type mappingRef struct {
+	oldSID string
+	name   string
+}
+
+// mappingRefSet de-duplicates source mappings by source list SID (m.Sid), not
+// friendly name: Twilio allows two distinct lists to share a friendly name,
+// while each mapping's Sid is the mapped list's SID on both platforms.
+type mappingRefSet struct {
+	seen map[string]bool
+	refs []mappingRef
+}
+
+func (s *mappingRefSet) add(oldSID, name string) {
+	if s.seen[oldSID] {
+		return
 	}
-	return names
+	s.seen[oldSID] = true
+	s.refs = append(s.refs, mappingRef{oldSID: oldSID, name: name})
+}
+
+func mappingLabel(name, oldSID string) string {
+	if oldSID == "" {
+		return name
+	}
+	if name == "" {
+		return oldSID
+	}
+	return name + " (" + oldSID + ")"
 }
 
 func (r *sipRun) migrateCredListMappings(twilioDomainSid, domainName, newDomainSID string) error {
@@ -484,11 +522,12 @@ func (r *sipRun) migrateCredListMappings(twilioDomainSid, domainName, newDomainS
 	if err != nil {
 		return fmt.Errorf("list Twilio Auth/Calls credential-list mappings for %s: %w", domainName, err)
 	}
-	names := uniqueMappingNames(maps, func(m twapi.ApiV2010SipCredentialListMapping) string { return deref(m.FriendlyName) })
-	for _, name := range uniqueMappingNames(authMaps, func(m twapi.ApiV2010SipAuthCallsCredentialListMapping) string { return deref(m.FriendlyName) }) {
-		if !containsString(names, name) {
-			names = append(names, name)
-		}
+	refs := mappingRefSet{seen: make(map[string]bool)}
+	for _, m := range maps {
+		refs.add(deref(m.Sid), deref(m.FriendlyName))
+	}
+	for _, m := range authMaps {
+		refs.add(deref(m.Sid), deref(m.FriendlyName))
 	}
 
 	existing, err := collectSIPCredMappings(r.ctx, r.domains, r.pager, newDomainSID)
@@ -500,12 +539,12 @@ func (r *sipRun) migrateCredListMappings(twilioDomainSid, domainName, newDomainS
 		mapped[deref(m.Sid)] = true
 	}
 
-	for _, name := range names {
-		id := "cred-list-mapping " + name + " -> " + domainName
-		newListSID, ok := r.credListByName[name]
+	for _, ref := range refs.refs {
+		id := "cred-list-mapping " + mappingLabel(ref.name, ref.oldSID) + " -> " + domainName
+		newListSID, ok := r.credListSIDByOldSID[ref.oldSID]
 		switch {
-		case !ok:
-			r.add(id, StatusFailed, "no migrated credential list named "+name)
+		case !ok || newListSID == "":
+			r.add(id, StatusFailed, fmt.Sprintf("no migrated credential list for source SID %s (friendly name %q)", ref.oldSID, ref.name))
 		case mapped[newListSID]:
 			r.add(id, StatusSkipped, "already mapped on VoiceML")
 		case r.opts.DryRun:
@@ -518,6 +557,7 @@ func (r *sipRun) migrateCredListMappings(twilioDomainSid, domainName, newDomainS
 					r.add(id, StatusFailed, cErr.Error())
 				}
 			} else {
+				mapped[newListSID] = true
 				r.add(id, StatusCreated, "")
 			}
 		}
@@ -531,7 +571,10 @@ func (r *sipRun) migrateRegistrationsMappings(twilioDomainSid, domainName, newDo
 	if err != nil {
 		return fmt.Errorf("list Twilio Auth/Registrations credential-list mappings for %s: %w", domainName, err)
 	}
-	names := uniqueMappingNames(maps, func(m twapi.ApiV2010SipAuthRegistrationsCredentialListMapping) string { return deref(m.FriendlyName) })
+	refs := mappingRefSet{seen: make(map[string]bool)}
+	for _, m := range maps {
+		refs.add(deref(m.Sid), deref(m.FriendlyName))
+	}
 
 	existing, err := collectSIPRegistrationMappings(r.ctx, r.domains, r.pager, newDomainSID)
 	if err != nil {
@@ -542,12 +585,12 @@ func (r *sipRun) migrateRegistrationsMappings(twilioDomainSid, domainName, newDo
 		mapped[deref(m.Sid)] = true
 	}
 
-	for _, name := range names {
-		id := "registration-mapping " + name + " -> " + domainName
-		newListSID, ok := r.credListByName[name]
+	for _, ref := range refs.refs {
+		id := "registration-mapping " + mappingLabel(ref.name, ref.oldSID) + " -> " + domainName
+		newListSID, ok := r.credListSIDByOldSID[ref.oldSID]
 		switch {
-		case !ok:
-			r.add(id, StatusFailed, "no migrated credential list named "+name)
+		case !ok || newListSID == "":
+			r.add(id, StatusFailed, fmt.Sprintf("no migrated credential list for source SID %s (friendly name %q)", ref.oldSID, ref.name))
 		case mapped[newListSID]:
 			r.add(id, StatusSkipped, "already registered on VoiceML")
 		case r.opts.DryRun:
@@ -560,6 +603,7 @@ func (r *sipRun) migrateRegistrationsMappings(twilioDomainSid, domainName, newDo
 					r.add(id, StatusFailed, cErr.Error())
 				}
 			} else {
+				mapped[newListSID] = true
 				r.add(id, StatusCreated, "")
 			}
 		}
@@ -577,11 +621,12 @@ func (r *sipRun) migrateACLMappings(twilioDomainSid, domainName, newDomainSID st
 	if err != nil {
 		return fmt.Errorf("list Twilio Auth/Calls IP-ACL mappings for %s: %w", domainName, err)
 	}
-	names := uniqueMappingNames(maps, func(m twapi.ApiV2010SipIpAccessControlListMapping) string { return deref(m.FriendlyName) })
-	for _, name := range uniqueMappingNames(authMaps, func(m twapi.ApiV2010SipAuthCallsIpAccessControlListMapping) string { return deref(m.FriendlyName) }) {
-		if !containsString(names, name) {
-			names = append(names, name)
-		}
+	refs := mappingRefSet{seen: make(map[string]bool)}
+	for _, m := range maps {
+		refs.add(deref(m.Sid), deref(m.FriendlyName))
+	}
+	for _, m := range authMaps {
+		refs.add(deref(m.Sid), deref(m.FriendlyName))
 	}
 
 	existing, err := collectSIPACLMappings(r.ctx, r.domains, r.pager, newDomainSID)
@@ -593,12 +638,12 @@ func (r *sipRun) migrateACLMappings(twilioDomainSid, domainName, newDomainSID st
 		mapped[deref(m.Sid)] = true
 	}
 
-	for _, name := range names {
-		id := "ip-acl-mapping " + name + " -> " + domainName
-		newACLSID, ok := r.aclByName[name]
+	for _, ref := range refs.refs {
+		id := "ip-acl-mapping " + mappingLabel(ref.name, ref.oldSID) + " -> " + domainName
+		newACLSID, ok := r.aclSIDByOldSID[ref.oldSID]
 		switch {
-		case !ok:
-			r.add(id, StatusFailed, "no migrated IP ACL named "+name)
+		case !ok || newACLSID == "":
+			r.add(id, StatusFailed, fmt.Sprintf("no migrated IP ACL for source SID %s (friendly name %q)", ref.oldSID, ref.name))
 		case mapped[newACLSID]:
 			r.add(id, StatusSkipped, "already mapped on VoiceML")
 		case r.opts.DryRun:
@@ -611,21 +656,13 @@ func (r *sipRun) migrateACLMappings(twilioDomainSid, domainName, newDomainSID st
 					r.add(id, StatusFailed, cErr.Error())
 				}
 			} else {
+				mapped[newACLSID] = true
 				r.add(id, StatusCreated, "")
 			}
 		}
 	}
 
 	return nil
-}
-
-func containsString(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }
 
 func isAlreadyAssociated(err error) bool {
