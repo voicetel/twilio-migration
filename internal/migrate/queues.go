@@ -46,6 +46,9 @@ func allQueues(ctx context.Context, dst queueDest, params voiceml.ListPageParams
 
 // Queues migrates call Queues. Idempotent by friendly name: a queue whose
 // friendly name already exists on VoiceML (on any destination page) is skipped.
+// Source queues that share a non-empty friendly name are reported as failed for
+// renaming, because VoiceML queue friendly names must be unique and the source
+// queues cannot be told apart.
 //
 // Copied: FriendlyName and MaxSize (when > 0; VoiceML accepts 1-5000 and
 // defaults MaxSize to 1000 when omitted, matching Twilio's default of 1000 and
@@ -79,6 +82,7 @@ func migrateQueues(ctx context.Context, src queueSource, dst queueDest, opts Opt
 	for _, q := range existing {
 		have[voiceml.StringValue(q.FriendlyName)] = true
 	}
+	shared := sharedNames(queues, func(q twapi.ApiV2010Queue) string { return deref(q.FriendlyName) })
 
 	for _, q := range queues {
 		name := deref(q.FriendlyName)
@@ -88,6 +92,9 @@ func migrateQueues(ctx context.Context, src queueSource, dst queueDest, opts Opt
 		case name == "":
 			item.Status = StatusFailed
 			item.Detail = "source queue has no friendly_name"
+		case shared[name]:
+			item.Status = StatusFailed
+			item.Detail = sharedNameDetail
 		case have[name]:
 			item.Status = StatusSkipped
 			item.Detail = "already present on VoiceML"
