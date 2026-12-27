@@ -219,6 +219,16 @@ type fakeSIPDomains struct {
 	aclMapNext      *string
 	regMapNext      *string
 
+	// Destination mapping List/Create domain-SID arguments, for asserting that
+	// an empty destination domain SID is never queried or written.
+	credMapListSIDs, aclMapListSIDs, regMapListSIDs       []string
+	credMapCreateSIDs, aclMapCreateSIDs, regMapCreateSIDs []string
+	listCredMapCalls, listACLMapCalls, listRegMapCalls    int
+
+	// Per-domain create overrides keyed by VoiceML domain name.
+	createErrByDomain map[string]error
+	sidByDomain       map[string]string
+
 	listErr, createErr, listCredMapErr, createCredMapErr, listACLMapErr, createACLMapErr error
 	listRegMapErr, createRegMapErr                                                       error
 }
@@ -230,49 +240,65 @@ func (f *fakeSIPDomains) List(context.Context, voiceml.ListSIPParams) (*voiceml.
 	return &voiceml.SIPDomainList{Domains: f.existing}, nil
 }
 func (f *fakeSIPDomains) Create(_ context.Context, p voiceml.CreateSIPDomainParams) (*voiceml.SIPDomain, error) {
+	if err := f.createErrByDomain[p.DomainName]; err != nil {
+		return nil, err
+	}
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
 	f.created = append(f.created, p.DomainName)
 	f.createdDomains = append(f.createdDomains, p)
-	return &voiceml.SIPDomain{Sid: strp("SDnew"), DomainName: strp(p.DomainName)}, nil
+	sid := "SDnew"
+	if override, ok := f.sidByDomain[p.DomainName]; ok {
+		sid = override
+	}
+	return &voiceml.SIPDomain{Sid: strp(sid), DomainName: strp(p.DomainName)}, nil
 }
-func (f *fakeSIPDomains) ListCredentialListMappings(context.Context, string, voiceml.ListPageParams) (*voiceml.SIPCredentialListMappingList, error) {
+func (f *fakeSIPDomains) ListCredentialListMappings(_ context.Context, domainSID string, _ voiceml.ListPageParams) (*voiceml.SIPCredentialListMappingList, error) {
+	f.listCredMapCalls++
+	f.credMapListSIDs = append(f.credMapListSIDs, domainSID)
 	if f.listCredMapErr != nil {
 		return nil, f.listCredMapErr
 	}
 	return &voiceml.SIPCredentialListMappingList{CredentialListMappings: f.existingCredMap, Page: voiceml.Page{NextPageURI: f.credMapNext}}, nil
 }
-func (f *fakeSIPDomains) CreateCredentialListMapping(_ context.Context, _ string, p voiceml.CreateSIPCredentialListMappingParams) (*voiceml.SIPDomainMapping, error) {
+func (f *fakeSIPDomains) CreateCredentialListMapping(_ context.Context, domainSID string, p voiceml.CreateSIPCredentialListMappingParams) (*voiceml.SIPDomainMapping, error) {
 	f.credMapCalls++
+	f.credMapCreateSIDs = append(f.credMapCreateSIDs, domainSID)
 	if f.createCredMapErr != nil {
 		return nil, f.createCredMapErr
 	}
 	f.credMaps = append(f.credMaps, p.CredentialListSid)
 	return &voiceml.SIPDomainMapping{}, nil
 }
-func (f *fakeSIPDomains) ListIpAccessControlListMappings(context.Context, string, voiceml.ListPageParams) (*voiceml.SIPIpAccessControlListMappingList, error) {
+func (f *fakeSIPDomains) ListIpAccessControlListMappings(_ context.Context, domainSID string, _ voiceml.ListPageParams) (*voiceml.SIPIpAccessControlListMappingList, error) {
+	f.listACLMapCalls++
+	f.aclMapListSIDs = append(f.aclMapListSIDs, domainSID)
 	if f.listACLMapErr != nil {
 		return nil, f.listACLMapErr
 	}
 	return &voiceml.SIPIpAccessControlListMappingList{IpAccessControlListMappings: f.existingACLMap, Page: voiceml.Page{NextPageURI: f.aclMapNext}}, nil
 }
-func (f *fakeSIPDomains) CreateIpAccessControlListMapping(_ context.Context, _ string, p voiceml.CreateSIPIpAccessControlListMappingParams) (*voiceml.SIPDomainMapping, error) {
+func (f *fakeSIPDomains) CreateIpAccessControlListMapping(_ context.Context, domainSID string, p voiceml.CreateSIPIpAccessControlListMappingParams) (*voiceml.SIPDomainMapping, error) {
 	f.aclMapCalls++
+	f.aclMapCreateSIDs = append(f.aclMapCreateSIDs, domainSID)
 	if f.createACLMapErr != nil {
 		return nil, f.createACLMapErr
 	}
 	f.aclMaps = append(f.aclMaps, p.IpAccessControlListSid)
 	return &voiceml.SIPDomainMapping{}, nil
 }
-func (f *fakeSIPDomains) ListAuthRegistrationsCredentialListMappings(context.Context, string, voiceml.ListPageParams) (*voiceml.SIPAuthDomainMappingList, error) {
+func (f *fakeSIPDomains) ListAuthRegistrationsCredentialListMappings(_ context.Context, domainSID string, _ voiceml.ListPageParams) (*voiceml.SIPAuthDomainMappingList, error) {
+	f.listRegMapCalls++
+	f.regMapListSIDs = append(f.regMapListSIDs, domainSID)
 	if f.listRegMapErr != nil {
 		return nil, f.listRegMapErr
 	}
 	return &voiceml.SIPAuthDomainMappingList{Contents: f.existingRegMap, Page: voiceml.Page{NextPageURI: f.regMapNext}}, nil
 }
-func (f *fakeSIPDomains) CreateAuthRegistrationsCredentialListMapping(_ context.Context, _ string, p voiceml.CreateSIPCredentialListMappingParams) (*voiceml.SIPAuthDomainMapping, error) {
+func (f *fakeSIPDomains) CreateAuthRegistrationsCredentialListMapping(_ context.Context, domainSID string, p voiceml.CreateSIPCredentialListMappingParams) (*voiceml.SIPAuthDomainMapping, error) {
 	f.regMapCalls++
+	f.regMapCreateSIDs = append(f.regMapCreateSIDs, domainSID)
 	if f.createRegMapErr != nil {
 		return nil, f.createRegMapErr
 	}
@@ -859,14 +885,22 @@ func TestMigrateMappings_TwilioListError(t *testing.T) {
 }
 
 func TestMigrateMappings_SkipsDomainWithoutNewSID(t *testing.T) {
-	// A domain with no entry in domainBySID (never created/matched) must be
-	// skipped without attempting any mapping calls.
-	src := fakeSIPSource{domains: []twapi.ApiV2010SipDomain{{Sid: strp("SD1"), DomainName: strp("acme.vml.voice.tel")}}}
+	// A domain with no destination SID on a live run reports its source mappings
+	// skipped without calling any destination mapping List or Create.
+	src := fakeSIPSource{
+		domains:  []twapi.ApiV2010SipDomain{{Sid: strp("SD1"), DomainName: strp("acme.vml.voice.tel")}},
+		credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}},
+		aclMaps:  map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{Sid: strp("ALold"), FriendlyName: strp("Office")}}},
+	}
 	domains := &fakeSIPDomains{listCredMapErr: errors.New("must not be called")}
 	r := newRun(src, domains, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
 	if err := r.migrateMappings(); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	if r.res.Count(StatusSkipped) != 2 || len(r.res.Items) != 2 {
+		t.Errorf("expected 2 skipped mapping items, got %+v", r.res.Items)
+	}
+	assertNoSIPMappingCalls(t, domains)
 }
 
 // --- migrateCredListMappings branch coverage ---
@@ -2007,4 +2041,424 @@ func TestMigrateSIP_SourceListsWithoutSIDDoNotPopulateEmptySIDBridge(t *testing.
 	if len(domains.credMaps) != 0 || len(domains.aclMaps) != 0 {
 		t.Errorf("mapping with empty source SID must not be bridged: cred=%v acl=%v", domains.credMaps, domains.aclMaps)
 	}
+}
+
+// --- domain create failures and source mapping reporting ---
+
+func assertNoSIPMappingCalls(t *testing.T, d *fakeSIPDomains) {
+	t.Helper()
+	if d.listCredMapCalls != 0 || d.listACLMapCalls != 0 || d.listRegMapCalls != 0 {
+		t.Errorf("destination mapping List called on missing domain SID: cred=%d acl=%d reg=%d",
+			d.listCredMapCalls, d.listACLMapCalls, d.listRegMapCalls)
+	}
+	if d.credMapCalls != 0 || d.aclMapCalls != 0 || d.regMapCalls != 0 {
+		t.Errorf("destination mapping Create called on missing domain SID: cred=%d acl=%d reg=%d",
+			d.credMapCalls, d.aclMapCalls, d.regMapCalls)
+	}
+}
+
+func assertNoEmptyDomainSIDMappingCalls(t *testing.T, d *fakeSIPDomains) {
+	t.Helper()
+	for _, sids := range [][]string{
+		d.credMapListSIDs, d.aclMapListSIDs, d.regMapListSIDs,
+		d.credMapCreateSIDs, d.aclMapCreateSIDs, d.regMapCreateSIDs,
+	} {
+		if slices.Contains(sids, "") {
+			t.Errorf("mapping List/Create called with empty domain SID: %v", sids)
+		}
+	}
+}
+
+func sipMappingItemsByID(res Result) map[string]ItemResult {
+	out := map[string]ItemResult{}
+	for _, it := range res.Items {
+		if strings.HasPrefix(it.ID, "cred-list-mapping ") ||
+			strings.HasPrefix(it.ID, "registration-mapping ") ||
+			strings.HasPrefix(it.ID, "ip-acl-mapping ") {
+			out[it.ID] = it
+		}
+	}
+	return out
+}
+
+func failedDomainSIPSource() fakeSIPSource {
+	return fakeSIPSource{
+		credLists: []twapi.ApiV2010SipCredentialList{
+			{Sid: strp("CLbase"), FriendlyName: strp("BasePhones")},
+			{Sid: strp("CLauth"), FriendlyName: strp("AuthPhones")},
+			{Sid: strp("CLreg"), FriendlyName: strp("RegPhones")},
+		},
+		acls: []twapi.ApiV2010SipIpAccessControlList{
+			{Sid: strp("ALbase"), FriendlyName: strp("BaseACL")},
+			{Sid: strp("ALauth"), FriendlyName: strp("AuthACL")},
+		},
+		domains: []twapi.ApiV2010SipDomain{{Sid: strp("SDoldVoip"), DomainName: strp("voicetel.sip.twilio.com")}},
+		credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SDoldVoip": {
+			{Sid: strp("CLbase"), FriendlyName: strp("BasePhones")},
+		}},
+		authCredMaps: map[string][]twapi.ApiV2010SipAuthCallsCredentialListMapping{"SDoldVoip": {
+			{Sid: strp("CLbase"), FriendlyName: strp("BasePhones")}, // duplicate association on Auth/Calls collapses
+			{Sid: strp("CLauth"), FriendlyName: strp("AuthPhones")},
+		}},
+		regMaps: map[string][]twapi.ApiV2010SipAuthRegistrationsCredentialListMapping{"SDoldVoip": {
+			{Sid: strp("CLreg"), FriendlyName: strp("RegPhones")},
+		}},
+		aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SDoldVoip": {
+			{Sid: strp("ALbase"), FriendlyName: strp("BaseACL")},
+		}},
+		authACLMaps: map[string][]twapi.ApiV2010SipAuthCallsIpAccessControlListMapping{"SDoldVoip": {
+			{Sid: strp("ALbase"), FriendlyName: strp("BaseACL")}, // collapses
+			{Sid: strp("ALauth"), FriendlyName: strp("AuthACL")},
+		}},
+	}
+}
+
+var failedDomainMappingIDs = []string{
+	"cred-list-mapping BasePhones (CLbase) -> voicetel.vml.voice.tel",
+	"cred-list-mapping AuthPhones (CLauth) -> voicetel.vml.voice.tel",
+	"registration-mapping RegPhones (CLreg) -> voicetel.vml.voice.tel",
+	"ip-acl-mapping BaseACL (ALbase) -> voicetel.vml.voice.tel",
+	"ip-acl-mapping AuthACL (ALauth) -> voicetel.vml.voice.tel",
+}
+
+const voicetelDomainMissingDetail = "domain voicetel.vml.voice.tel is not present on VoiceML, so this mapping was not attached"
+
+func TestMigrateSIP_DomainCreate21232ReportsMappingsSkipped(t *testing.T) {
+	src := failedDomainSIPSource()
+	ctx := context.Background()
+
+	// Dry-run plans all five distinct source mappings with their normal IDs.
+	dryDomains := &fakeSIPDomains{}
+	dryRes, err := migrateSIP(ctx, src, dryDomains, &fakeSIPCredLists{}, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry-run migrateSIP: %v", err)
+	}
+	for _, id := range failedDomainMappingIDs {
+		it := itemOf(t, dryRes, id)
+		if it.Status != StatusPlanned || it.Detail != "" {
+			t.Errorf("dry-run mapping %q = %+v, want StatusPlanned with empty detail", id, it)
+		}
+	}
+	assertNoSIPMappingCalls(t, dryDomains)
+	if len(dryDomains.created) != 0 {
+		t.Errorf("dry-run created domains: %v", dryDomains.created)
+	}
+
+	// Live run: domain label is owned by another tenant, so create gets 21232.
+	apiErr := &voiceml.APIError{StatusCode: 400, Code: 21232, Message: "Domain voicetel.vml.voice.tel already exists."}
+	liveDomains := &fakeSIPDomains{createErrByDomain: map[string]error{"voicetel.vml.voice.tel": apiErr}}
+	liveRes, err := migrateSIP(ctx, src, liveDomains, &fakeSIPCredLists{}, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+	if err != nil {
+		t.Fatalf("live migrateSIP: %v", err)
+	}
+
+	domIt := itemOf(t, liveRes, "domain voicetel.sip.twilio.com -> voicetel.vml.voice.tel")
+	if domIt.Status != StatusFailed {
+		t.Errorf("domain status = %s, want StatusFailed", domIt.Status)
+	}
+	if !strings.HasPrefix(domIt.Detail, apiErr.Error()) ||
+		!strings.Contains(domIt.Detail, "Domain voicetel.vml.voice.tel already exists.") ||
+		!strings.Contains(domIt.Detail, "already taken on VoiceML outside this account") {
+		t.Errorf("domain detail must keep original message and explain taken label: %q", domIt.Detail)
+	}
+
+	liveMaps := sipMappingItemsByID(liveRes)
+	dryMaps := sipMappingItemsByID(dryRes)
+	if len(dryMaps) != len(failedDomainMappingIDs) || len(liveMaps) != len(dryMaps) {
+		t.Fatalf("mapping item counts differ: dry=%d live=%d want %d", len(dryMaps), len(liveMaps), len(failedDomainMappingIDs))
+	}
+	for id := range dryMaps {
+		lit, ok := liveMaps[id]
+		if !ok {
+			t.Errorf("live run missing mapping item %q present in dry-run", id)
+			continue
+		}
+		if lit.Status != StatusSkipped || lit.Detail != voicetelDomainMissingDetail {
+			t.Errorf("live mapping %q = (%s, %q), want StatusSkipped with %q", id, lit.Status, lit.Detail, voicetelDomainMissingDetail)
+		}
+	}
+
+	if len(liveRes.Items) != len(dryRes.Items) {
+		t.Errorf("live item count %d != dry-run item count %d: %+v", len(liveRes.Items), len(dryRes.Items), liveRes.Items)
+	}
+	total := liveRes.Count(StatusCreated) + liveRes.Count(StatusSkipped) + liveRes.Count(StatusFailed)
+	if total != len(dryRes.Items) {
+		t.Errorf("live created+skipped+failed = %d, want %d", total, len(dryRes.Items))
+	}
+	assertNoSIPMappingCalls(t, liveDomains)
+
+	t.Run("wrapped 21232 also explained", func(t *testing.T) {
+		wrapped := fmt.Errorf("create domain: %w", apiErr)
+		d := &fakeSIPDomains{createErrByDomain: map[string]error{"voicetel.vml.voice.tel": wrapped}}
+		res, err := migrateSIP(ctx, src, d, &fakeSIPCredLists{}, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+		if err != nil {
+			t.Fatalf("migrateSIP: %v", err)
+		}
+		it := itemOf(t, res, "domain voicetel.sip.twilio.com -> voicetel.vml.voice.tel")
+		if it.Status != StatusFailed || !strings.HasPrefix(it.Detail, wrapped.Error()) || !strings.Contains(it.Detail, "outside this account") {
+			t.Errorf("wrapped 21232 item=%+v", it)
+		}
+		assertNoSIPMappingCalls(t, d)
+	})
+
+	t.Run("missing domain wins over unresolvable source list SID", func(t *testing.T) {
+		s := failedDomainSIPSource()
+		s.credMaps["SDoldVoip"] = append(s.credMaps["SDoldVoip"], twapi.ApiV2010SipCredentialListMapping{Sid: strp("CLunmigrated"), FriendlyName: strp("Ghost")})
+		s.aclMaps["SDoldVoip"] = append(s.aclMaps["SDoldVoip"], twapi.ApiV2010SipIpAccessControlListMapping{Sid: strp("ALunmigrated"), FriendlyName: strp("GhostACL")})
+		d := &fakeSIPDomains{createErrByDomain: map[string]error{"voicetel.vml.voice.tel": apiErr}}
+		res, err := migrateSIP(ctx, s, d, &fakeSIPCredLists{}, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+		if err != nil {
+			t.Fatalf("migrateSIP: %v", err)
+		}
+		for _, id := range []string{
+			"cred-list-mapping Ghost (CLunmigrated) -> voicetel.vml.voice.tel",
+			"ip-acl-mapping GhostACL (ALunmigrated) -> voicetel.vml.voice.tel",
+		} {
+			it := itemOf(t, res, id)
+			if it.Status != StatusSkipped || it.Detail != voicetelDomainMissingDetail {
+				t.Errorf("mapping of failed domain with unmigrated list = %+v, want StatusSkipped domain detail", it)
+			}
+		}
+		assertNoSIPMappingCalls(t, d)
+	})
+}
+
+func TestMigrateSIP_DomainCreateNon21232KeepsExactDetail(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"other 400 code", &voiceml.APIError{StatusCode: 400, Code: 20001, Message: "some other refusal"}},
+		{"server 500", &voiceml.APIError{StatusCode: 500, Code: 20004, Message: "internal error"}},
+		{"plain error", errors.New("connection refused")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := failedDomainSIPSource()
+			d := &fakeSIPDomains{createErrByDomain: map[string]error{"voicetel.vml.voice.tel": tc.err}}
+			res, err := migrateSIP(ctx, src, d, &fakeSIPCredLists{}, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+			if err != nil {
+				t.Fatalf("migrateSIP: %v", err)
+			}
+			it := itemOf(t, res, "domain voicetel.sip.twilio.com -> voicetel.vml.voice.tel")
+			if it.Status != StatusFailed || it.Detail != tc.err.Error() {
+				t.Errorf("domain item = (%s, %q), want StatusFailed with exact detail %q", it.Status, it.Detail, tc.err.Error())
+			}
+			maps := sipMappingItemsByID(res)
+			if len(maps) != len(failedDomainMappingIDs) {
+				t.Fatalf("mapping items = %d, want %d", len(maps), len(failedDomainMappingIDs))
+			}
+			for id := range maps {
+				if m := maps[id]; m.Status != StatusSkipped || m.Detail != voicetelDomainMissingDetail {
+					t.Errorf("mapping %q = %+v, want StatusSkipped domain detail", id, m)
+				}
+			}
+			assertNoSIPMappingCalls(t, d)
+		})
+	}
+}
+
+func TestMigrateSIP_MixedDomainSuccessAndFailure(t *testing.T) {
+	src := fakeSIPSource{
+		credLists: []twapi.ApiV2010SipCredentialList{
+			{Sid: strp("CLok"), FriendlyName: strp("OkPhones")},
+			{Sid: strp("CLbad"), FriendlyName: strp("BadPhones")},
+		},
+		acls: []twapi.ApiV2010SipIpAccessControlList{
+			{Sid: strp("ALok"), FriendlyName: strp("OkACL")},
+			{Sid: strp("ALbad"), FriendlyName: strp("BadACL")},
+		},
+		domains: []twapi.ApiV2010SipDomain{
+			{Sid: strp("SDokOld"), DomainName: strp("ok.sip.twilio.com")},
+			{Sid: strp("SDbadOld"), DomainName: strp("taken.sip.twilio.com")},
+		},
+		credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{
+			"SDokOld":  {{Sid: strp("CLok"), FriendlyName: strp("OkPhones")}},
+			"SDbadOld": {{Sid: strp("CLbad"), FriendlyName: strp("BadPhones")}},
+		},
+		aclMaps: map[string][]twapi.ApiV2010SipIpAccessControlListMapping{
+			"SDokOld":  {{Sid: strp("ALok"), FriendlyName: strp("OkACL")}},
+			"SDbadOld": {{Sid: strp("ALbad"), FriendlyName: strp("BadACL")}},
+		},
+		regMaps: map[string][]twapi.ApiV2010SipAuthRegistrationsCredentialListMapping{
+			"SDokOld":  {{Sid: strp("CLok"), FriendlyName: strp("OkPhones")}},
+			"SDbadOld": {{Sid: strp("CLbad"), FriendlyName: strp("BadPhones")}},
+		},
+	}
+	takenErr := &voiceml.APIError{StatusCode: 400, Code: 21232, Message: "Domain taken.vml.voice.tel already exists."}
+	ctx := context.Background()
+
+	domains := &fakeSIPDomains{
+		createErrByDomain: map[string]error{"taken.vml.voice.tel": takenErr},
+		sidByDomain:       map[string]string{"ok.vml.voice.tel": "SDokNew"},
+	}
+	credLists := &fakeSIPCredLists{}
+	acls := &fakeSIPACLs{}
+	res, err := migrateSIP(ctx, src, domains, credLists, acls, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+	if err != nil {
+		t.Fatalf("first live run: %v", err)
+	}
+
+	// Domain A creates and maps normally; domain B fails and its mappings skip.
+	if it := itemOf(t, res, "domain ok.sip.twilio.com -> ok.vml.voice.tel"); it.Status != StatusCreated {
+		t.Errorf("domain A status=%s, want StatusCreated", it.Status)
+	}
+	for _, id := range []string{
+		"cred-list-mapping OkPhones (CLok) -> ok.vml.voice.tel",
+		"ip-acl-mapping OkACL (ALok) -> ok.vml.voice.tel",
+		"registration-mapping OkPhones (CLok) -> ok.vml.voice.tel",
+	} {
+		if it := itemOf(t, res, id); it.Status != StatusCreated {
+			t.Errorf("domain A mapping %q = %+v, want StatusCreated", id, it)
+		}
+	}
+	wantBadDetail := "domain taken.vml.voice.tel is not present on VoiceML, so this mapping was not attached"
+	for _, id := range []string{
+		"cred-list-mapping BadPhones (CLbad) -> taken.vml.voice.tel",
+		"ip-acl-mapping BadACL (ALbad) -> taken.vml.voice.tel",
+		"registration-mapping BadPhones (CLbad) -> taken.vml.voice.tel",
+	} {
+		it := itemOf(t, res, id)
+		if it.Status != StatusSkipped || it.Detail != wantBadDetail {
+			t.Errorf("domain B mapping %q = %+v, want StatusSkipped %q", id, it, wantBadDetail)
+		}
+	}
+	if !slices.Equal(domains.credMapListSIDs, []string{"SDokNew"}) ||
+		!slices.Equal(domains.aclMapListSIDs, []string{"SDokNew"}) ||
+		!slices.Equal(domains.regMapListSIDs, []string{"SDokNew"}) {
+		t.Errorf("destination mapping List must only target SDokNew: cred=%v acl=%v reg=%v",
+			domains.credMapListSIDs, domains.aclMapListSIDs, domains.regMapListSIDs)
+	}
+	assertNoEmptyDomainSIDMappingCalls(t, domains)
+	if len(domains.credMaps) != 1 || domains.credMaps[0] != "CLnew1" ||
+		len(domains.aclMaps) != 1 || domains.aclMaps[0] != "ALnew1" ||
+		len(domains.regMaps) != 1 || domains.regMaps[0] != "CLnew1" {
+		t.Fatalf("only domain A mappings should be written: cred=%v acl=%v reg=%v", domains.credMaps, domains.aclMaps, domains.regMaps)
+	}
+
+	// Re-run with domain A and its mappings present on VoiceML: domain A skips via
+	// mapped[...] without creating, and domain B still skips without writes.
+	domains2 := &fakeSIPDomains{
+		existing:        []voiceml.SIPDomain{{Sid: strp("SDokNew"), DomainName: strp("ok.vml.voice.tel")}},
+		existingCredMap: []voiceml.SIPDomainMapping{{Sid: strp("CLvmOk")}},
+		existingACLMap:  []voiceml.SIPDomainMapping{{Sid: strp("ALvmOk")}},
+		existingRegMap:  []voiceml.SIPAuthDomainMapping{{Sid: strp("CLvmOk")}},
+		createErrByDomain: map[string]error{
+			"taken.vml.voice.tel": takenErr,
+		},
+	}
+	credLists2 := &fakeSIPCredLists{existing: []voiceml.SIPCredentialList{
+		{Sid: strp("CLvmOk"), FriendlyName: strp("OkPhones")},
+		{Sid: strp("CLvmBad"), FriendlyName: strp("BadPhones")},
+	}}
+	acls2 := &fakeSIPACLs{existing: []voiceml.SIPIpAccessControlList{
+		{Sid: strp("ALvmOk"), FriendlyName: strp("OkACL")},
+		{Sid: strp("ALvmBad"), FriendlyName: strp("BadACL")},
+	}}
+	res2, err := migrateSIP(ctx, src, domains2, credLists2, acls2, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{})
+	if err != nil {
+		t.Fatalf("second live run: %v", err)
+	}
+	wantItem(t, res2, "cred-list-mapping OkPhones (CLok) -> ok.vml.voice.tel", StatusSkipped, "already mapped on VoiceML")
+	wantItem(t, res2, "ip-acl-mapping OkACL (ALok) -> ok.vml.voice.tel", StatusSkipped, "already mapped on VoiceML")
+	wantItem(t, res2, "registration-mapping OkPhones (CLok) -> ok.vml.voice.tel", StatusSkipped, "already registered on VoiceML")
+	for _, id := range []string{
+		"cred-list-mapping BadPhones (CLbad) -> taken.vml.voice.tel",
+		"ip-acl-mapping BadACL (ALbad) -> taken.vml.voice.tel",
+		"registration-mapping BadPhones (CLbad) -> taken.vml.voice.tel",
+	} {
+		if it := itemOf(t, res2, id); it.Status != StatusSkipped || it.Detail != wantBadDetail {
+			t.Errorf("second run domain B mapping %q = %+v", id, it)
+		}
+	}
+	if domains2.credMapCalls != 0 || domains2.aclMapCalls != 0 || domains2.regMapCalls != 0 {
+		t.Errorf("second run must not create mappings: cred=%d acl=%d reg=%d",
+			domains2.credMapCalls, domains2.aclMapCalls, domains2.regMapCalls)
+	}
+	if !slices.Equal(domains2.credMapListSIDs, []string{"SDokNew"}) ||
+		!slices.Equal(domains2.aclMapListSIDs, []string{"SDokNew"}) ||
+		!slices.Equal(domains2.regMapListSIDs, []string{"SDokNew"}) {
+		t.Errorf("second run destination mapping List must only target SDokNew: cred=%v acl=%v reg=%v",
+			domains2.credMapListSIDs, domains2.aclMapListSIDs, domains2.regMapListSIDs)
+	}
+	assertNoEmptyDomainSIDMappingCalls(t, domains2)
+}
+
+func TestMigrateMappings_DryRunAndEdgeCases(t *testing.T) {
+	t.Run("dry run still plans mappings for new domain with empty SID", func(t *testing.T) {
+		src := failedDomainSIPSource()
+		d := &fakeSIPDomains{}
+		res, err := migrateSIP(context.Background(), src, d, &fakeSIPCredLists{}, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{DryRun: true})
+		if err != nil {
+			t.Fatalf("dry-run migrateSIP: %v", err)
+		}
+		if res.Count(StatusPlanned) == 0 || len(sipMappingItemsByID(res)) != len(failedDomainMappingIDs) {
+			t.Fatalf("expected all mappings planned, got %+v", res.Items)
+		}
+		assertNoSIPMappingCalls(t, d)
+	})
+
+	t.Run("dry run skips source domain absent from domainBySID", func(t *testing.T) {
+		src := fakeSIPSource{
+			domains:  []twapi.ApiV2010SipDomain{{Sid: strp("SD1"), DomainName: strp("acme.sip.twilio.com")}},
+			credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}},
+		}
+		d := &fakeSIPDomains{listCredMapErr: errors.New("must not be called")}
+		r := newRun(src, d, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{DryRun: true})
+		if err := r.migrateMappings(); err != nil {
+			t.Fatalf("migrateMappings: %v", err)
+		}
+		if len(r.res.Items) != 0 {
+			t.Errorf("dry-run must not emit mapping items for unplanned domain, got %+v", r.res.Items)
+		}
+		assertNoSIPMappingCalls(t, d)
+	})
+
+	t.Run("nameless source domain never enters mapping phase", func(t *testing.T) {
+		src := fakeSIPSource{
+			domains:  []twapi.ApiV2010SipDomain{{Sid: strp("SDnoname")}},
+			credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SDnoname": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}},
+			aclMaps:  map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SDnoname": {{Sid: strp("ALold"), FriendlyName: strp("Office")}}},
+		}
+		for _, dry := range []bool{false, true} {
+			d := &fakeSIPDomains{}
+			res, err := migrateSIP(context.Background(), src, d, &fakeSIPCredLists{}, &fakeSIPACLs{}, &fakeSIPPager{}, fakePhoneSource{}, &fakePhoneDest{}, Options{DryRun: dry})
+			if err != nil {
+				t.Fatalf("migrateSIP(dry=%v): %v", dry, err)
+			}
+			wantItem(t, res, "domain", StatusFailed, "source domain has no domain_name")
+			if len(sipMappingItemsByID(res)) != 0 {
+				t.Errorf("dry=%v: nameless domain must not emit mapping items: %+v", dry, res.Items)
+			}
+			assertNoSIPMappingCalls(t, d)
+		}
+	})
+
+	t.Run("live run with ok entry but empty SID skips without destination calls", func(t *testing.T) {
+		src := fakeSIPSource{
+			domains:  []twapi.ApiV2010SipDomain{{Sid: strp("SD1"), DomainName: strp("acme.sip.twilio.com")}},
+			credMaps: map[string][]twapi.ApiV2010SipCredentialListMapping{"SD1": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}},
+			aclMaps:  map[string][]twapi.ApiV2010SipIpAccessControlListMapping{"SD1": {{Sid: strp("ALold"), FriendlyName: strp("Office")}}},
+			regMaps:  map[string][]twapi.ApiV2010SipAuthRegistrationsCredentialListMapping{"SD1": {{Sid: strp("CLold"), FriendlyName: strp("Phones")}}},
+		}
+		d := &fakeSIPDomains{
+			listCredMapErr: errors.New("must not list cred mappings for empty SID"),
+			listACLMapErr:  errors.New("must not list ACL mappings for empty SID"),
+			listRegMapErr:  errors.New("must not list reg mappings for empty SID"),
+		}
+		r := newRun(src, d, &fakeSIPCredLists{}, &fakeSIPACLs{}, Options{})
+		r.domainBySID["acme.vml.voice.tel"] = "" // present in map, but SID is empty
+		if err := r.migrateMappings(); err != nil {
+			t.Fatalf("migrateMappings: %v", err)
+		}
+		if r.res.Count(StatusSkipped) != 3 || len(r.res.Items) != 3 {
+			t.Errorf("expected 3 skipped mappings, got %+v", r.res.Items)
+		}
+		for _, it := range r.res.Items {
+			if it.Detail != "domain acme.vml.voice.tel is not present on VoiceML, so this mapping was not attached" {
+				t.Errorf("unexpected detail: %+v", it)
+			}
+		}
+		assertNoSIPMappingCalls(t, d)
+	})
 }
