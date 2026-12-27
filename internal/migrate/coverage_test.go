@@ -1,6 +1,10 @@
 package migrate
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+)
 
 // TestCoverageInventoryConsistent is the tool's own coverage gate: it fails the
 // build if the resource inventory and the registered migrators drift apart, so
@@ -27,13 +31,23 @@ func TestCoverageInventoryConsistent(t *testing.T) {
 			if e.Reason == "" {
 				t.Errorf("%q (%s) must document a reason", e.Resource, e.Status)
 			}
+			if e.Note != "" {
+				t.Errorf("%q (%s) carries a note (%q) — notes are for migrated resources", e.Resource, e.Status, e.Note)
+			}
 		default:
 			t.Errorf("%q has invalid status %q", e.Resource, e.Status)
 		}
 	}
 
+	optIn := make(map[string]bool)
+	for _, m := range OptIn() {
+		optIn[m.Name()] = true
+	}
 	registered := make(map[string]bool)
-	for _, m := range Default() {
+	for _, m := range slices.Concat(Default(), OptIn()) {
+		if registered[m.Name()] {
+			t.Errorf("migrator %q is registered twice", m.Name())
+		}
 		registered[m.Name()] = true
 
 		// Every registered migrator MUST be inventoried as migrated.
@@ -44,6 +58,9 @@ func TestCoverageInventoryConsistent(t *testing.T) {
 		}
 		if e.Status != CovMigrated {
 			t.Errorf("migrator %q is registered but Inventory() marks it %q", m.Name(), e.Status)
+		}
+		if optIn[m.Name()] != strings.HasPrefix(e.Note, "opt-in") {
+			t.Errorf("migrator %q: opt-in is %v but its note says %q", m.Name(), optIn[m.Name()], e.Note)
 		}
 	}
 

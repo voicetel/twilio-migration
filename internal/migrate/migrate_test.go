@@ -3,6 +3,7 @@ package migrate
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -17,32 +18,65 @@ func (f fakeMigrator) Migrate(context.Context, *Clients, Options) (Result, error
 	return f.res, f.err
 }
 
-func TestDefaultMigrators(t *testing.T) {
-	names := make(map[string]bool)
-	for _, m := range Default() {
-		names[m.Name()] = true
+func migratorNames(ms []Migrator) []string {
+	var names []string
+	for _, m := range ms {
+		names = append(names, m.Name())
 	}
-	for _, want := range []string{"phone-numbers", "applications"} {
-		if !names[want] {
-			t.Errorf("Default() missing %q", want)
+	return names
+}
+
+func TestDefaultRunsDependenciesFirst(t *testing.T) {
+	names := migratorNames(Default())
+	for _, c := range []struct{ first, then string }{
+		{"applications", "phone-numbers"},
+		{"phone-numbers", "sip-trunking"},
+		{"phone-numbers", "messaging"},
+		{"phone-numbers", "inbound-regions"},
+		{"sip-trunking", "byoc-trunks"},
+		{"sip-trunking", "source-ip-mappings"},
+		{"sip-trunking", "inbound-regions"},
+		{"connection-policies", "byoc-trunks"},
+		{"ip-records", "source-ip-mappings"},
+		{"messaging", "conversations"},
+		{"conversations", "conversation-services"},
+	} {
+		first, then := slices.Index(names, c.first), slices.Index(names, c.then)
+		if first < 0 || then < 0 || first > then {
+			t.Errorf("%s must run before %s, got %v", c.first, c.then, names)
 		}
 	}
 }
 
 func TestSelect(t *testing.T) {
-	all := []Migrator{fakeMigrator{name: "a"}, fakeMigrator{name: "b"}}
-
-	sel, unknown := Select(all, nil)
-	if len(sel) != 2 || len(unknown) != 0 {
-		t.Errorf("empty only should select all: %d %v", len(sel), unknown)
+	defaults := []Migrator{fakeMigrator{name: "a"}, fakeMigrator{name: "b"}}
+	optIn := []Migrator{fakeMigrator{name: "keys"}}
+	for name, c := range map[string]struct{ only, selected, unknown []string }{
+		"no names leave the opt-in out": {nil, []string{"a", "b"}, nil},
+		"dependency order, not typed":   {[]string{"keys", "b", "a"}, []string{"a", "b", "keys"}, nil},
+		"repeated names run once":       {[]string{"b", "b"}, []string{"b"}, nil},
+		"opt-in alone":                  {[]string{"keys"}, []string{"keys"}, nil},
+		"unknown names":                 {[]string{"zzz", "b", "B"}, []string{"b"}, []string{"zzz", "B"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			selected, unknown := Select(defaults, optIn, c.only)
+			if got := migratorNames(selected); !slices.Equal(got, c.selected) {
+				t.Errorf("selected = %v, want %v", got, c.selected)
+			}
+			if !slices.Equal(unknown, c.unknown) {
+				t.Errorf("unknown = %v, want %v", unknown, c.unknown)
+			}
+		})
 	}
+}
 
-	sel, unknown = Select(all, []string{"b", "zzz"})
-	if len(sel) != 1 || sel[0].Name() != "b" {
-		t.Errorf("select b failed: %+v", sel)
+func TestAPIKeysAreOptIn(t *testing.T) {
+	if names := migratorNames(Default()); slices.Contains(names, "api-keys") {
+		t.Errorf("api-keys must not be in a default run: %v", names)
 	}
-	if len(unknown) != 1 || unknown[0] != "zzz" {
-		t.Errorf("unknown not reported: %v", unknown)
+	selected, unknown := Select(Default(), OptIn(), []string{"api-keys"})
+	if got := migratorNames(selected); !slices.Equal(got, []string{"api-keys"}) || len(unknown) != 0 {
+		t.Errorf("--only api-keys selects %v (unknown %v)", got, unknown)
 	}
 }
 

@@ -19,6 +19,8 @@ type ResourceCoverage struct {
 	Status   Coverage
 	// Reason is required for CovUnmigratable and CovRoadmap.
 	Reason string
+	// Note says what else to know about a CovMigrated resource, if anything.
+	Note string
 }
 
 // Inventory is the AUTHORITATIVE list of every VoiceML config resource the
@@ -31,9 +33,9 @@ type ResourceCoverage struct {
 // here (as CovRoadmap until a migrator lands); the test then enforces it.
 func Inventory() []ResourceCoverage {
 	return []ResourceCoverage{
-		// Implemented.
-		{Resource: "phone-numbers", Status: CovMigrated},
+		// Implemented, in run order.
 		{Resource: "applications", Status: CovMigrated},
+		{Resource: "phone-numbers", Status: CovMigrated},
 		{Resource: "sip-trunking", Status: CovMigrated},
 		{Resource: "messaging", Status: CovMigrated},
 		{Resource: "queues", Status: CovMigrated},
@@ -41,12 +43,24 @@ func Inventory() []ResourceCoverage {
 		{Resource: "connection-policies", Status: CovMigrated},
 		{Resource: "byoc-trunks", Status: CovMigrated},
 		{Resource: "source-ip-mappings", Status: CovMigrated},
+		{Resource: "inbound-regions", Status: CovMigrated},
+		{Resource: "dialing-permissions", Status: CovMigrated},
+		{Resource: "recording-configurations", Status: CovMigrated},
 		{Resource: "conversations", Status: CovMigrated},
-		{Resource: "assistants", Status: CovMigrated},
+		{Resource: "conversation-services", Status: CovMigrated},
+		{Resource: "assistants", Status: CovMigrated, Note: "Twilio has withdrawn the product; skipped when its API is no longer served"},
+		{Resource: "api-keys", Status: CovMigrated, Note: "opt-in: runs only when named with --only, because it issues new keys and secrets"},
 
 		// Cannot be migrated by any tool.
-		{Resource: "outgoing-caller-ids", Status: CovUnmigratable, Reason: "created ONLY via phone validation — Twilio (and VoiceML) expose CreateValidationRequest, not a direct create; each number must be re-verified interactively on VoiceML"},
-		{Resource: "sip-inbound-region", Status: CovUnmigratable, Reason: "not exposed by voiceml-go-sdk"},
-		{Resource: "dialing-permissions", Status: CovUnmigratable, Reason: "assessed (#45): voiceml-go-sdk's VoiceV1Service exposes only a Fetch/UpdateSettings singleton for one boolean (DialingPermissionsInheritance); it has no write endpoint for what this resource actually represents on Twilio — the per-country and high-risk-prefix allow/deny list (DialingPermissionsCountry, bulk country updates, HrsPrefixes). Migrating only the inheritance flag would misrepresent the resource as migrated"},
+		{Resource: "outgoing-caller-ids", Status: CovUnmigratable, Reason: "neither API can create one directly: POST /OutgoingCallerIds is a validation request, so each number must be verified again on VoiceML"},
+		{Resource: "messaging-senders", Status: CovUnmigratable, Reason: "short codes, alphanumeric senders and channel senders in a sender pool have no VoiceML counterpart; its phone numbers are migrated"},
+		{Resource: "a2p-registrations", Status: CovUnmigratable, Reason: "VoiceML has no counterpart for a Messaging Service's US A2P 10DLC registration"},
+		{Resource: "trunk-inbound-regions", Status: CovUnmigratable, Reason: "VoiceML has no counterpart for the Routes v2 Trunks resource; the regions of phone numbers and SIP domains are migrated"},
+		{Resource: "default-recording-configuration", Status: CovUnmigratable, Reason: "VoiceML has no endpoint for the account's default recording configuration"},
+		{Resource: "conversation-credentials", Status: CovUnmigratable, Reason: "Twilio never returns the certificate or key of a push credential, and only Apple or Google can issue another"},
+		{Resource: "conversation-bindings", Status: CovUnmigratable, Reason: "push registrations of people's devices; they appear when an app registers and neither API can create one"},
+		{Resource: "assistants-segment-credentials", Status: CovUnmigratable, Reason: "Twilio never returns the Segment API key or write key"},
+		{Resource: "assistants-policies", Status: CovUnmigratable, Reason: "voiceml-go-sdk can only list the access policies of tools and knowledge"},
+		{Resource: "assistants-sessions", Status: CovUnmigratable, Reason: "sessions, their messages and feedback cannot be imported: posting a message runs the assistant again"},
 	}
 }

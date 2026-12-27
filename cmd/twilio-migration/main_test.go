@@ -28,19 +28,6 @@ var testBinPath = os.Args[0]
 
 // --- pure helpers ---
 
-func TestMigratorNames(t *testing.T) {
-	got := migratorNames()
-	want := names(migrate.Default())
-	if len(got) != len(want) {
-		t.Fatalf("migratorNames() = %v, want %v", got, want)
-	}
-	for i := range got {
-		if got[i] != want[i] {
-			t.Errorf("migratorNames()[%d] = %q, want %q", i, got[i], want[i])
-		}
-	}
-}
-
 func TestNames(t *testing.T) {
 	if got := names(nil); len(got) != 0 {
 		t.Errorf("names(nil) = %v, want empty", got)
@@ -117,7 +104,7 @@ func TestReport_PlannedAndSkipped(t *testing.T) {
 		{ID: "f", Status: migrate.StatusSkipped, Detail: "already present on VoiceML; messages not replayed"},
 		{ID: "g", Status: migrate.StatusSkipped, Detail: "no destination equivalent"},
 	}})
-	want := "  sip              created=0 skipped=5 planned=2 failed=0\n" +
+	want := "  sip                      created=0 skipped=5 planned=2 failed=0\n" +
 		"      planned a\n" +
 		"      planned b: password will be generated\n" +
 		"      skipped f: already present on VoiceML; messages not replayed\n" +
@@ -203,8 +190,16 @@ func TestPrintCoverage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadAll: %v", err)
 	}
-	if !strings.Contains(string(data), "Resource coverage") {
-		t.Errorf("printCoverage output missing header, got:\n%s", data)
+	for _, want := range []string{
+		"Resource coverage",
+		"\n[roadmap]\n\n", // nothing is left to do
+		"\n  applications\n",
+		"  api-keys                        opt-in: ",
+		"  outgoing-caller-ids             neither API",
+	} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("printCoverage output missing %q, got:\n%s", want, data)
+		}
 	}
 }
 
@@ -452,15 +447,30 @@ func TestRun_LoadError(t *testing.T) {
 	})
 }
 
-func TestRun_UnknownMigratorNoneSelected(t *testing.T) {
-	setCredsEnv(t)
-	resetFlags([]string{"twilio-migration", "--only=bogus"})
+// TestRun_UnknownMigrator has no credentials set, so it also shows that a
+// misspelt name is refused before anything is asked for.
+func TestRun_UnknownMigrator(t *testing.T) {
+	clearCredsEnv(t)
+	resetFlags([]string{"twilio-migration", "--only=queues,bogus"})
 	withStdout(t, func() {
 		err := run()
-		if err == nil || !strings.Contains(err.Error(), "no migrators selected") {
-			t.Fatalf("run() = %v, want \"no migrators selected\"", err)
+		if err == nil || !strings.Contains(err.Error(), "--only: bogus (available: ") || !strings.Contains(err.Error(), "api-keys") {
+			t.Fatalf("run() = %v, want an error naming bogus and what is available", err)
 		}
 	})
+}
+
+func TestRun_HelpShowsOptIn(t *testing.T) {
+	resetFlags([]string{"twilio-migration", "--version"})
+	withStdout(t, func() {
+		if err := run(); err != nil {
+			t.Fatalf("run(): %v", err)
+		}
+	})
+	usage := flag.Lookup("only").Usage
+	if !strings.Contains(usage, "assistants. Only when named: api-keys") {
+		t.Errorf("--only usage does not set api-keys apart: %s", usage)
+	}
 }
 
 func TestRun_AbortedByConfirm(t *testing.T) {
