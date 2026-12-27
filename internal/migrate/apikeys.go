@@ -109,11 +109,15 @@ func apiKeyMigrate(ctx context.Context, src apiKeySource, dst apiKeyDest, opts O
 		case opts.DryRun:
 			item.Status = StatusPlanned
 			item.Detail = "would create a new API key with a freshly generated secret"
+		case ctx.Err() != nil:
+			// Nothing is sent any more, so no key can have been created.
+			item.Status = StatusFailed
+			item.Detail = ctx.Err().Error()
 		default:
 			created, cErr := dst.Create(ctx, voiceml.CreateKeyParams{FriendlyName: &name})
 			if cErr != nil {
 				item.Status = StatusFailed
-				item.Detail = cErr.Error()
+				item.Detail = apiKeyErrorDetail(cErr)
 			} else {
 				item.Status = StatusCreated
 				item.Detail = fmt.Sprintf("SID: %s, NEW secret (save now, shown once): %s",
@@ -125,6 +129,17 @@ func apiKeyMigrate(ctx context.Context, src apiKeySource, dst apiKeyDest, opts O
 	}
 
 	return res, nil
+}
+
+// apiKeyErrorDetail explains a key that was not created for certain. Without an
+// answer from the API (connection lost, run interrupted) VoiceML may have created
+// it all the same, but its secret was only in that answer. Later runs would then
+// skip the key as present.
+func apiKeyErrorDetail(err error) string {
+	if refusedByVoiceML(err) {
+		return err.Error()
+	}
+	return err.Error() + "; the key may have been created all the same, with a secret nobody has seen: if VoiceML lists it, delete it there before running again"
 }
 
 // apiKeyListAll reads every destination key page. It prefers Iterate and
