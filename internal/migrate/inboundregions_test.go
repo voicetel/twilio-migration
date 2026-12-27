@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -423,5 +424,49 @@ func TestInboundRegionsMigrateAdapter(t *testing.T) {
 	}
 	if postCount != 2 {
 		t.Errorf("update POST count=%d want 2", postCount)
+	}
+}
+
+// Before anything is migrated, a dry run says which regions a full run would
+// set, without asking VoiceML about resources it does not have.
+func TestMigrateInboundRegions_DryRunBeforeAnythingIsMigrated(t *testing.T) {
+	src := fakeInboundListSource{
+		numbers: []twapi.ApiV2010IncomingPhoneNumber{
+			{PhoneNumber: strp("+12025550100")}, {PhoneNumber: strp("+12025550101")}, {PhoneNumber: strp("+12025550102")},
+		},
+		domains: []twapi.ApiV2010SipDomain{{DomainName: strp("a.sip.twilio.com")}, {DomainName: strp("b.sip.twilio.com")}},
+	}
+	routes := fakeInboundRouteSource{
+		phoneRegions: map[string]*twroutes.RoutesV2PhoneNumber{
+			"+12025550100": {VoiceRegion: strp("ie1")},
+			"+12025550101": {},
+		},
+		domainRegions: map[string]*twroutes.RoutesV2SipDomain{
+			"a.sip.twilio.com": {VoiceRegion: strp("au1")},
+			"b.sip.twilio.com": {},
+		},
+	}
+	asked := errors.New("asked VoiceML for the route of something it does not have")
+	dst := &fakeInboundRegionDest{
+		phoneErrs:  map[string]error{"+12025550100": asked, "+12025550101": asked, "+12025550102": asked},
+		domainErrs: map[string]error{"a.vml.voice.tel": asked, "b.vml.voice.tel": asked},
+	}
+
+	res, err := migrateInboundRegions(context.Background(), src, routes, dst, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	want := []ItemResult{
+		{"phone-number +12025550100", StatusPlanned, "would set voice region to ie1; the phone number has to be migrated to VoiceML first"},
+		{"phone-number +12025550101", StatusSkipped, "no voice region set on Twilio"},
+		{"phone-number +12025550102", StatusSkipped, "no route on Twilio"},
+		{"sip-domain a.sip.twilio.com -> a.vml.voice.tel", StatusPlanned, "would set voice region to au1; the SIP domain has to be migrated to VoiceML first"},
+		{"sip-domain b.sip.twilio.com -> b.vml.voice.tel", StatusSkipped, "no voice region set on Twilio"},
+	}
+	if !slices.Equal(res.Items, want) {
+		t.Errorf("items:\n got %+v\nwant %+v", res.Items, want)
+	}
+	if len(dst.updatedPhones)+len(dst.updatedDomains) != 0 {
+		t.Errorf("a dry run wrote: %v %v", dst.updatedPhones, dst.updatedDomains)
 	}
 }
