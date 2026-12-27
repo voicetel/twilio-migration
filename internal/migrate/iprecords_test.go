@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -246,7 +247,7 @@ func TestMigrateIPRecords_SkipsRecordOnDestinationPageTwo(t *testing.T) {
 				nextURL: strp("https://voiceml.test/v1/IpRecords?PageSize=1&Page=1&PageToken=ip2"),
 			},
 			"token:ip2": {
-				items: []voiceml.VoiceV1IpRecord{{IpAddress: strp("203.0.113.2")}},
+				items: []voiceml.VoiceV1IpRecord{{IpAddress: strp("203.0.113.2"), CidrPrefixLength: 24}},
 			},
 		},
 	}
@@ -383,5 +384,46 @@ func TestIPRecordsMigrateAdapter(t *testing.T) {
 func TestIPRecordsName(t *testing.T) {
 	if (IPRecords{}).Name() != "ip-records" {
 		t.Errorf("name=%q", (IPRecords{}).Name())
+	}
+}
+
+func TestIPRange(t *testing.T) {
+	for _, tc := range []struct {
+		addr   string
+		prefix int
+		want   string
+	}{
+		{"203.0.113.0", 0, "203.0.113.0"},
+		{"203.0.113.0", 32, "203.0.113.0"},
+		{"203.0.113.0", 24, "203.0.113.0/24"},
+		{"", 24, ""},
+	} {
+		if got := ipRange(tc.addr, tc.prefix); got != tc.want {
+			t.Errorf("ipRange(%q, %d)=%q want %q", tc.addr, tc.prefix, got, tc.want)
+		}
+	}
+}
+
+// The same address with another prefix length covers other hosts.
+func TestMigrateIPRecords_PrefixLengthTellsRecordsApart(t *testing.T) {
+	src := fakeIPRecordSource{records: []twvoice.VoiceV1IpRecord{
+		{IpAddress: strp("203.0.113.0"), CidrPrefixLength: 24},
+		{IpAddress: strp("203.0.113.0"), CidrPrefixLength: 32},
+	}}
+	dst := &fakeIPRecordDest{existing: []voiceml.VoiceV1IpRecord{{IpAddress: strp("203.0.113.0")}}}
+
+	res, err := migrateIPRecords(context.Background(), src, dst, Options{})
+	if err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	want := []ItemResult{
+		{ID: "203.0.113.0/24", Status: StatusCreated},
+		{ID: "203.0.113.0", Status: StatusSkipped, Detail: "already present on VoiceML"},
+	}
+	if !slices.Equal(res.Items, want) {
+		t.Errorf("items=%+v want %+v", res.Items, want)
+	}
+	if len(dst.created) != 1 || voiceml.IntValue(dst.created[0].CidrPrefixLength) != 24 {
+		t.Errorf("created=%+v", dst.created)
 	}
 }

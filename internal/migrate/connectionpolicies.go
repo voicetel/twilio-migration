@@ -48,8 +48,8 @@ func allConnectionPolicyTargets(ctx context.Context, dst connPolicyDest, policyS
 
 // ConnectionPolicies migrates Voice v1 Connection Policies and their nested
 // Targets. Policies are idempotent by friendly name across every destination
-// page; Targets are idempotent by SIP URI across every destination target page
-// within their policy. Existing policies also have their missing targets
+// page; Targets are idempotent by SIP URI count across every destination target
+// page within their policy. Existing policies also have their missing targets
 // synced. A policy whose name another has, on either side, is reported as
 // failed: treating the two as one would send calls to each other's targets.
 //
@@ -158,8 +158,11 @@ func migrateConnectionPolicies(ctx context.Context, src connPolicySource, dst co
 
 // migrateConnectionPolicyTargets copies the Targets of one Twilio connection
 // policy into the corresponding VoiceML policy (voicemlPolicySid). Idempotent
-// by SIP URI target string. When voicemlPolicySid is empty on a dry-run (a new
-// policy), targets are planned from source without reading destination targets.
+// by SIP URI target count within its policy: each existing VoiceML target with
+// a given URI accounts for one source target with that URI, and excess source
+// targets are created (or planned on dry-run). When voicemlPolicySid is empty on
+// a dry-run (a new policy), targets are planned from source without reading
+// destination targets.
 func migrateConnectionPolicyTargets(ctx context.Context, src connPolicySource, dst connPolicyDest, twilioPolicySid, policyLabel, voicemlPolicySid string, opts Options, res *Result) error {
 	targets, err := src.ListConnectionPolicyTarget(twilioPolicySid, &twvoice.ListConnectionPolicyTargetParams{})
 	if err != nil {
@@ -170,14 +173,14 @@ func migrateConnectionPolicyTargets(ctx context.Context, src connPolicySource, d
 		return nil
 	}
 
-	have := make(map[string]bool)
+	have := make(map[string]int)
 	if voicemlPolicySid != "" {
 		existing, err := allConnectionPolicyTargets(ctx, dst, voicemlPolicySid)
 		if err != nil {
 			return fmt.Errorf("list VoiceML connection policy targets for %s: %w", policyLabel, err)
 		}
 		for _, t := range existing {
-			have[deref(t.Target)] = true
+			have[deref(t.Target)]++
 		}
 	}
 
@@ -188,7 +191,8 @@ func migrateConnectionPolicyTargets(ctx context.Context, src connPolicySource, d
 		switch {
 		case uri == "":
 			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: "source target has no target URI"})
-		case have[uri]:
+		case have[uri] > 0:
+			have[uri]--
 			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusSkipped, Detail: "already present on VoiceML"})
 		case opts.DryRun:
 			res.Items = append(res.Items, ItemResult{ID: id, Status: StatusPlanned})

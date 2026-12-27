@@ -32,7 +32,7 @@ type sourceIPMappingDest interface {
 // pair. Both references are re-pointed at the already-migrated VoiceML
 // resources: the Twilio mapping only gives the OLD SIDs, which are
 // meaningless on VoiceML, so each is bridged to its NEW SID via the natural
-// key it shares across accounts (IP address for records, domain name for SIP
+// key it shares across accounts (IP address and prefix length for records, domain name for SIP
 // domains). Must run after ip-records (G1) and sip-trunking.
 type SourceIPMappings struct{}
 
@@ -118,8 +118,8 @@ func labelOr(labels map[string]string, sid string) string {
 }
 
 // sourceIPRecordBridge resolves old (Twilio) IP record SIDs to new
-// (VoiceML) ones by bridging through the IP address they share, and returns
-// a human-readable label (the IP address) for each old SID. See bridgedSID for
+// (VoiceML) ones by bridging through the IP address and prefix length they
+// share, and returns a human-readable label (the same) for each old SID. See bridgedSID for
 // what the first map says about records that are not on VoiceML.
 func sourceIPRecordBridge(ctx context.Context, src sourceIPMappingSource, dst sourceIPMappingDest) (newSIDByOldSID, labelByOldSID map[string]string, err error) {
 	twilioRecords, err := src.ListIpRecord(&twvoice.ListIpRecordParams{})
@@ -131,18 +131,18 @@ func sourceIPRecordBridge(ctx context.Context, src sourceIPMappingSource, dst so
 		return nil, nil, fmt.Errorf("list VoiceML IP records: %w", err)
 	}
 
-	newSIDByAddr := make(map[string]string, len(voicemlRecords))
+	newSIDByRange := make(map[string]string, len(voicemlRecords))
 	for _, r := range voicemlRecords {
-		newSIDByAddr[deref(r.IpAddress)] = deref(r.Sid)
+		newSIDByRange[ipRange(deref(r.IpAddress), r.CidrPrefixLength)] = deref(r.Sid)
 	}
 
 	newSIDByOldSID = make(map[string]string, len(twilioRecords))
 	labelByOldSID = make(map[string]string, len(twilioRecords))
 	for _, r := range twilioRecords {
 		oldSID := deref(r.Sid)
-		addr := deref(r.IpAddress)
-		labelByOldSID[oldSID] = addr
-		newSIDByOldSID[oldSID] = newSIDByAddr[addr]
+		entry := ipRange(deref(r.IpAddress), r.CidrPrefixLength)
+		labelByOldSID[oldSID] = entry
+		newSIDByOldSID[oldSID] = newSIDByRange[entry]
 	}
 	return newSIDByOldSID, labelByOldSID, nil
 }

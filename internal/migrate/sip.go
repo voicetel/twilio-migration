@@ -311,7 +311,7 @@ func (r *sipRun) migrateAccessControlLists() error {
 }
 
 // migrateIPAddresses copies the IP entries of a Twilio ACL into the VoiceML ACL.
-// Idempotent by IP address.
+// Idempotent by IP address and prefix length.
 func (r *sipRun) migrateIPAddresses(twilioACLSid, aclLabel, voicemlACLSid string) error {
 	addrs, err := r.src.ListSipIpAddress(twilioACLSid, &twapi.ListSipIpAddressParams{})
 	if err != nil {
@@ -323,16 +323,17 @@ func (r *sipRun) migrateIPAddresses(twilioACLSid, aclLabel, voicemlACLSid string
 	}
 	have := make(map[string]bool, len(existing))
 	for _, ip := range existing {
-		have[deref(ip.IpAddress)] = true
+		have[ipRange(deref(ip.IpAddress), ip.CidrPrefixLength)] = true
 	}
 
 	for _, ip := range addrs {
 		addr := deref(ip.IpAddress)
-		id := "ip " + addr + " (" + aclLabel + ")"
+		entry := ipRange(addr, ip.CidrPrefixLength)
+		id := "ip " + entry + " (" + aclLabel + ")"
 		switch {
 		case addr == "":
 			r.add(id, StatusFailed, "source IP address is empty")
-		case have[addr]:
+		case have[entry]:
 			r.add(id, StatusSkipped, "already present on VoiceML")
 		case r.opts.DryRun:
 			r.add(id, StatusPlanned, "")
