@@ -35,15 +35,25 @@ type fakeSourceIPMappingDest struct {
 	existingMappings []voiceml.VoiceV1SourceIpMapping
 	existingRecords  []voiceml.VoiceV1IpRecord
 	created          []voiceml.CreateVoiceV1SourceIpMappingParams
+	mappingMeta      voiceml.VoiceV1Meta
+	mappingNext      map[string]*voiceml.VoiceV1SourceIpMappingList
+	recordMeta       voiceml.VoiceV1Meta
+	recordNext       map[string]*voiceml.VoiceV1IpRecordList
 
 	listMapErr, createErr, listRecordErr error
 }
 
-func (f *fakeSourceIPMappingDest) ListSourceIpMappings(context.Context, voiceml.V1PageParams) (*voiceml.VoiceV1SourceIpMappingList, error) {
+func (f *fakeSourceIPMappingDest) ListSourceIpMappings(_ context.Context, p voiceml.V1PageParams) (*voiceml.VoiceV1SourceIpMappingList, error) {
 	if f.listMapErr != nil {
 		return nil, f.listMapErr
 	}
-	return &voiceml.VoiceV1SourceIpMappingList{SourceIpMappings: f.existingMappings}, nil
+	if p.PageToken != nil {
+		if page, ok := f.mappingNext[*p.PageToken]; ok {
+			return page, nil
+		}
+		return nil, errors.New("unexpected mapping page token")
+	}
+	return &voiceml.VoiceV1SourceIpMappingList{SourceIpMappings: f.existingMappings, Meta: f.mappingMeta}, nil
 }
 
 func (f *fakeSourceIPMappingDest) CreateSourceIpMapping(_ context.Context, p voiceml.CreateVoiceV1SourceIpMappingParams) (*voiceml.VoiceV1SourceIpMapping, error) {
@@ -54,11 +64,17 @@ func (f *fakeSourceIPMappingDest) CreateSourceIpMapping(_ context.Context, p voi
 	return &voiceml.VoiceV1SourceIpMapping{IpRecordSid: &p.IpRecordSid, SipDomainSid: &p.SipDomainSid}, nil
 }
 
-func (f *fakeSourceIPMappingDest) ListIpRecords(context.Context, voiceml.V1PageParams) (*voiceml.VoiceV1IpRecordList, error) {
+func (f *fakeSourceIPMappingDest) ListIpRecords(_ context.Context, p voiceml.V1PageParams) (*voiceml.VoiceV1IpRecordList, error) {
 	if f.listRecordErr != nil {
 		return nil, f.listRecordErr
 	}
-	return &voiceml.VoiceV1IpRecordList{IpRecords: f.existingRecords}, nil
+	if p.PageToken != nil {
+		if page, ok := f.recordNext[*p.PageToken]; ok {
+			return page, nil
+		}
+		return nil, errors.New("unexpected record page token")
+	}
+	return &voiceml.VoiceV1IpRecordList{IpRecords: f.existingRecords, Meta: f.recordMeta}, nil
 }
 
 func sampleMappingSource() fakeSourceIPMappingSource {
@@ -69,7 +85,7 @@ func sampleMappingSource() fakeSourceIPMappingSource {
 }
 
 func sampleDomainSource() fakeByocDomainSource {
-	return fakeByocDomainSource{domains: []twapi.ApiV2010SipDomain{{Sid: strp("SDold"), DomainName: strp("acme.vml.voice.tel")}}}
+	return fakeByocDomainSource{domains: []twapi.ApiV2010SipDomain{{Sid: strp("SDold"), DomainName: strp("acme.sip.twilio.com")}}}
 }
 
 func TestMigrateSourceIPMappings_FullRemap(t *testing.T) {
@@ -86,7 +102,7 @@ func TestMigrateSourceIPMappings_FullRemap(t *testing.T) {
 	if res.Count(StatusCreated) != 1 {
 		t.Errorf("counts: %+v", res)
 	}
-	if res.Items[0].ID != "ip-record 203.0.113.4 -> domain acme.vml.voice.tel" {
+	if res.Items[0].ID != "ip-record 203.0.113.4 -> domain acme.sip.twilio.com" {
 		t.Errorf("unexpected label: %q", res.Items[0].ID)
 	}
 }
@@ -206,5 +222,53 @@ func TestLabelOr(t *testing.T) {
 func TestSourceIPMappingsName(t *testing.T) {
 	if (SourceIPMappings{}).Name() != "source-ip-mappings" {
 		t.Errorf("name=%q", (SourceIPMappings{}).Name())
+	}
+}
+
+func TestMigrateSourceIPMappings_PagesRecordsAndMappings(t *testing.T) {
+	t.Run("bridges IP record on page two", func(t *testing.T) {
+		dst := &fakeSourceIPMappingDest{
+			recordMeta: voiceml.VoiceV1Meta{NextPageURL: strp("https://voiceml.test/v1/IpRecords?PageToken=p2")},
+			recordNext: map[string]*voiceml.VoiceV1IpRecordList{
+				"p2": {IpRecords: []voiceml.VoiceV1IpRecord{{Sid: strp("ILnew"), IpAddress: strp("203.0.113.4")}}},
+			},
+		}
+		domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}}
+		if _, err := migrateSourceIPMappings(context.Background(), sampleMappingSource(), sampleDomainSource(), dst, domainDst, Options{}); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if len(dst.created) != 1 || dst.created[0].IpRecordSid != "ILnew" || dst.created[0].SipDomainSid != "SDnew" {
+			t.Errorf("created=%+v", dst.created)
+		}
+	})
+	t.Run("skips mapping on page two", func(t *testing.T) {
+		dst := &fakeSourceIPMappingDest{
+			existingRecords: []voiceml.VoiceV1IpRecord{{Sid: strp("ILnew"), IpAddress: strp("203.0.113.4")}},
+			mappingMeta:     voiceml.VoiceV1Meta{NextPageURL: strp("https://voiceml.test/v1/SourceIpMappings?PageToken=p2")},
+			mappingNext: map[string]*voiceml.VoiceV1SourceIpMappingList{
+				"p2": {SourceIpMappings: []voiceml.VoiceV1SourceIpMapping{{IpRecordSid: strp("ILnew"), SipDomainSid: strp("SDnew")}}},
+			},
+		}
+		domainDst := &fakeByocDomainDest{existing: []voiceml.SIPDomain{{Sid: strp("SDnew"), DomainName: strp("acme.vml.voice.tel")}}}
+		res, err := migrateSourceIPMappings(context.Background(), sampleMappingSource(), sampleDomainSource(), dst, domainDst, Options{})
+		if err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if res.Count(StatusSkipped) != 1 || len(dst.created) != 0 {
+			t.Errorf("result=%+v created=%+v", res, dst.created)
+		}
+	})
+}
+
+func TestAllSourceIPLists_BadNextPage(t *testing.T) {
+	dst := &fakeSourceIPMappingDest{
+		mappingMeta: voiceml.VoiceV1Meta{NextPageURL: strp("://bad")},
+		recordMeta:  voiceml.VoiceV1Meta{NextPageURL: strp("://bad")},
+	}
+	if _, err := allSourceIPMappings(context.Background(), dst); err == nil {
+		t.Error("expected bad mapping next page error")
+	}
+	if _, err := allIPRecords(context.Background(), dst); err == nil {
+		t.Error("expected bad record next page error")
 	}
 }

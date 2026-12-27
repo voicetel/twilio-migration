@@ -13,8 +13,11 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"golang.org/x/term"
 
@@ -60,7 +63,8 @@ func run() error {
 		Only:           splitCSV(*only),
 	}
 
-	cfg, err := config.Load(base, os.Getenv, newTerminalPrompter())
+	prompter := newTerminalPrompter()
+	cfg, err := config.Load(base, os.Getenv, prompter)
 	if err != nil {
 		return err
 	}
@@ -81,7 +85,7 @@ func run() error {
 		fmt.Println("Mode:                 DRY RUN (no writes)")
 	} else {
 		fmt.Println("Mode:                 LIVE (will create resources on VoiceML)")
-		if !*assumeYes && !confirm("Proceed?") {
+		if !*assumeYes && !prompter.confirm("Proceed?") {
 			return fmt.Errorf("aborted")
 		}
 	}
@@ -91,39 +95,69 @@ func run() error {
 		return err
 	}
 
-	results := migrate.Run(context.Background(), clients, selected, migrate.Options{DryRun: cfg.DryRun})
-	failures := report(os.Stdout, results)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	stderr := os.Stderr
+	defer context.AfterFunc(ctx, func() {
+		// Give the signals back their default action: a second one quits at once.
+		stop()
+		_, _ = fmt.Fprintln(stderr, "\ninterrupted: stopping after the current resource (interrupt again to quit now; generated passwords not yet shown would be lost)")
+	})()
+
+	return migrateAll(ctx, os.Stdout, clients, selected, migrate.Options{DryRun: cfg.DryRun})
+}
+
+// migrateAll runs the migrators, printing each one's outcome as it finishes. It
+// returns an error if any item failed or the run was interrupted.
+func migrateAll(ctx context.Context, w io.Writer, c *migrate.Clients, ms []migrate.Migrator, opts migrate.Options) error {
+	ran, failures := 0, 0
+	_, _ = fmt.Fprintln(w, "\nResults:")
+	err := migrate.Run(ctx, c, ms, opts, func(r migrate.Result) {
+		ran++
+		failures += report(w, r)
+	})
+	if err != nil {
+		return fmt.Errorf("run interrupted after %d of %d resource(s), %d item(s) failed: %w", ran, len(ms), failures, err)
+	}
 	if failures > 0 {
 		return fmt.Errorf("%d item(s) failed", failures)
 	}
-
 	return nil
 }
 
-// report prints a per-resource summary and returns the total failure count.
-func report(w *os.File, results []migrate.Result) int {
-	total := 0
-	_, _ = fmt.Fprintln(w, "\nResults:")
-	for _, r := range results {
-		_, _ = fmt.Fprintf(w, "  %-16s created=%d skipped=%d planned=%d failed=%d\n",
-			r.Resource,
-			r.Count(migrate.StatusCreated),
-			r.Count(migrate.StatusSkipped),
-			r.Count(migrate.StatusPlanned),
-			r.Count(migrate.StatusFailed),
-		)
-		for _, it := range r.Items {
-			switch {
-			case it.Status == migrate.StatusFailed:
-				_, _ = fmt.Fprintf(w, "      FAILED %s: %s\n", it.ID, it.Detail)
-			case it.Status == migrate.StatusCreated && it.Detail != "":
-				// Surfaces generated SIP credential passwords for redistribution.
-				_, _ = fmt.Fprintf(w, "      %s: %s\n", it.ID, it.Detail)
-			}
+// nothingToDo reports whether a skipped item's detail only says that the item
+// is in place ("already present on VoiceML", "already attached on VoiceML").
+// Anything further in the detail is worth showing.
+func nothingToDo(detail string) bool {
+	return detail == "" || strings.HasPrefix(detail, "already ") && strings.HasSuffix(detail, " on VoiceML")
+}
+
+// report prints one resource's summary and returns its failure count.
+func report(w io.Writer, r migrate.Result) int {
+	failed := r.Count(migrate.StatusFailed)
+	_, _ = fmt.Fprintf(w, "  %-16s created=%d skipped=%d planned=%d failed=%d\n",
+		r.Resource,
+		r.Count(migrate.StatusCreated),
+		r.Count(migrate.StatusSkipped),
+		r.Count(migrate.StatusPlanned),
+		failed,
+	)
+	for _, it := range r.Items {
+		switch {
+		case it.Status == migrate.StatusFailed:
+			_, _ = fmt.Fprintf(w, "      FAILED %s: %s\n", it.ID, it.Detail)
+		case it.Status == migrate.StatusCreated && it.Detail != "":
+			// Surfaces generated SIP credential passwords for redistribution.
+			_, _ = fmt.Fprintf(w, "      %s: %s\n", it.ID, it.Detail)
+		case it.Status == migrate.StatusPlanned && it.Detail == "":
+			_, _ = fmt.Fprintf(w, "      planned %s\n", it.ID)
+		case it.Status == migrate.StatusPlanned:
+			_, _ = fmt.Fprintf(w, "      planned %s: %s\n", it.ID, it.Detail)
+		case it.Status == migrate.StatusSkipped && !nothingToDo(it.Detail):
+			_, _ = fmt.Fprintf(w, "      skipped %s: %s\n", it.ID, it.Detail)
 		}
-		total += r.Count(migrate.StatusFailed)
 	}
-	return total
+	return failed
 }
 
 // printCoverage prints the resource coverage matrix grouped by status.
@@ -171,22 +205,10 @@ func splitCSV(s string) []string {
 	return out
 }
 
-func confirm(prompt string) bool {
-	fmt.Printf("%s [y/N] ", prompt)
-	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-	if err != nil {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(line)) {
-	case "y", "yes":
-		return true
-	default:
-		return false
-	}
-}
-
 // terminalPrompter reads interactive input from the real terminal. Secrets are
-// read without echo when stdin is a TTY.
+// read without echo when stdin is a TTY. Every prompt must go through the same
+// terminalPrompter: its reader buffers ahead, so with piped input a second
+// reader would find the remaining answers already consumed.
 type terminalPrompter struct {
 	r *bufio.Reader
 }
@@ -217,4 +239,19 @@ func (p *terminalPrompter) Secret(label string) (string, error) {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// confirm asks a yes/no question; anything but y or yes, or no input, is a no.
+func (p *terminalPrompter) confirm(prompt string) bool {
+	fmt.Printf("%s [y/N] ", prompt)
+	line, err := p.r.ReadString('\n')
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true
+	default:
+		return false
+	}
 }
