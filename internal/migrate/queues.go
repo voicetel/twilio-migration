@@ -9,6 +9,7 @@ import (
 )
 
 type queueSource interface {
+	// ListQueue auto-paginates on the Twilio side via StreamQueue.
 	ListQueue(params *twapi.ListQueueParams) ([]twapi.ApiV2010Queue, error)
 }
 
@@ -17,8 +18,40 @@ type queueDest interface {
 	Create(ctx context.Context, params voiceml.CreateQueueParams) (*voiceml.Queue, error)
 }
 
-// Queues migrates call Queues (friendly name + max size). Idempotent by
-// friendly name.
+// queueIterator is implemented by the real QueuesService and reads every page.
+// Fakes in tests need only implement queueDest.
+type queueIterator interface {
+	Iterate(ctx context.Context, params voiceml.ListPageParams) *voiceml.Pager[voiceml.Queue]
+}
+
+// allQueues reads every destination page when the destination supports
+// Iterate, falling back to one List call for test fakes.
+func allQueues(ctx context.Context, dst queueDest, params voiceml.ListPageParams) ([]voiceml.Queue, error) {
+	if it, ok := dst.(queueIterator); ok {
+		var out []voiceml.Queue
+		for q, err := range it.Iterate(ctx, params).All() {
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, q)
+		}
+		return out, nil
+	}
+	existing, err := dst.List(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	return existing.Queues, nil
+}
+
+// Queues migrates call Queues. Idempotent by friendly name: a queue whose
+// friendly name already exists on VoiceML (on any destination page) is skipped.
+//
+// Copied: FriendlyName and MaxSize (when > 0; VoiceML accepts 1-5000 and
+// defaults MaxSize to 1000 when omitted, matching Twilio's default of 1000 and
+// maximum of 5000). Twilio fields with no destination: CurrentSize and
+// AverageWaitTime are live queue statistics rather than configuration, and
+// AccountSid, DateCreated, DateUpdated, Sid and Uri are server-assigned metadata.
 type Queues struct{}
 
 // Name implements Migrator.
@@ -37,13 +70,13 @@ func migrateQueues(ctx context.Context, src queueSource, dst queueDest, opts Opt
 		return res, fmt.Errorf("list Twilio queues: %w", err)
 	}
 
-	existing, err := dst.List(ctx, voiceml.ListPageParams{})
+	existing, err := allQueues(ctx, dst, voiceml.ListPageParams{})
 	if err != nil {
 		return res, fmt.Errorf("list VoiceML queues: %w", err)
 	}
 
-	have := make(map[string]bool, len(existing.Queues))
-	for _, q := range existing.Queues {
+	have := make(map[string]bool, len(existing))
+	for _, q := range existing {
 		have[voiceml.StringValue(q.FriendlyName)] = true
 	}
 

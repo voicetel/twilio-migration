@@ -9,14 +9,16 @@ import (
 )
 
 // connPolicySource is the slice of twilio-go used to read Voice v1
-// Connection Policies and their Targets.
+// Connection Policies and their Targets. Both List methods auto-paginate on
+// the Twilio side via their Stream methods.
 type connPolicySource interface {
 	ListConnectionPolicy(params *twvoice.ListConnectionPolicyParams) ([]twvoice.VoiceV1ConnectionPolicy, error)
 	ListConnectionPolicyTarget(connectionPolicySid string, params *twvoice.ListConnectionPolicyTargetParams) ([]twvoice.VoiceV1ConnectionPolicyTarget, error)
 }
 
 // connPolicyDest is the slice of voiceml-go-sdk used to read/write
-// Connection Policies and their nested Targets.
+// Connection Policies and their nested Targets. The List methods return one
+// page at a time, following meta.next_page_url's cursor.
 type connPolicyDest interface {
 	ListConnectionPolicies(ctx context.Context, params voiceml.V1PageParams) (*voiceml.VoiceV1ConnectionPolicyList, error)
 	CreateConnectionPolicy(ctx context.Context, params voiceml.CreateVoiceV1ConnectionPolicyParams) (*voiceml.VoiceV1ConnectionPolicy, error)
@@ -24,11 +26,49 @@ type connPolicyDest interface {
 	CreateConnectionPolicyTarget(ctx context.Context, connectionPolicySid string, params voiceml.CreateVoiceV1ConnectionPolicyTargetParams) (*voiceml.VoiceV1ConnectionPolicyTarget, error)
 }
 
-// ConnectionPolicies migrates Voice v1 Connection Policies (named bags of SIP
-// URI Targets) and their nested Targets. Policies are idempotent by friendly
-// name; Targets are idempotent by SIP URI within their policy. Produces SIDs
-// a future byoc-trunks migrator (G3) will need to re-point, so this runs
-// before any resource that references a connection policy.
+func allConnectionPolicies(ctx context.Context, dst connPolicyDest) ([]voiceml.VoiceV1ConnectionPolicy, error) {
+	return listAllVoiceV1(ctx, func(ctx context.Context, params voiceml.V1PageParams) ([]voiceml.VoiceV1ConnectionPolicy, voiceml.VoiceV1Meta, error) {
+		page, err := dst.ListConnectionPolicies(ctx, params)
+		if err != nil {
+			return nil, voiceml.VoiceV1Meta{}, err
+		}
+		return page.ConnectionPolicies, page.Meta, nil
+	})
+}
+
+func allConnectionPolicyTargets(ctx context.Context, dst connPolicyDest, policySID string) ([]voiceml.VoiceV1ConnectionPolicyTarget, error) {
+	return listAllVoiceV1(ctx, func(ctx context.Context, params voiceml.V1PageParams) ([]voiceml.VoiceV1ConnectionPolicyTarget, voiceml.VoiceV1Meta, error) {
+		page, err := dst.ListConnectionPolicyTargets(ctx, policySID, params)
+		if err != nil {
+			return nil, voiceml.VoiceV1Meta{}, err
+		}
+		return page.Targets, page.Meta, nil
+	})
+}
+
+// ConnectionPolicies migrates Voice v1 Connection Policies and their nested
+// Targets. Policies are idempotent by friendly name across every destination
+// page; Targets are idempotent by SIP URI across every destination target page
+// within their policy. Existing policies also have their missing targets
+// synced.
+//
+// Policy fields copied: FriendlyName (the only field in
+// CreateVoiceV1ConnectionPolicyParams). Other Twilio policy fields (AccountSid,
+// DateCreated, DateUpdated, Links, Sid, Url) are server-assigned metadata or
+// links with no create destination.
+//
+// Target fields copied: Target, FriendlyName, Priority (always set, including
+// explicit 0; Twilio range is 0-65535 with default 10 and lower = higher
+// priority, whereas VoiceML defaults an omitted Priority to 10), Weight
+// (always set; Twilio range 1-65535, default 10) and Enabled. Other Twilio
+// target fields (AccountSid, Sid, DateCreated, DateUpdated, Url) are
+// server-assigned metadata, and ConnectionPolicySid is replaced by nesting the
+// target under the destination policy.
+//
+// On dry-run, targets of policies not yet on VoiceML are planned from the
+// source without reading or writing destination targets under an empty SID.
+// Produces SIDs a future byoc-trunks migrator will need to re-point, so this
+// runs before any resource that references a connection policy.
 type ConnectionPolicies struct{}
 
 // Name implements Migrator.
@@ -47,12 +87,12 @@ func migrateConnectionPolicies(ctx context.Context, src connPolicySource, dst co
 		return res, fmt.Errorf("list Twilio connection policies: %w", err)
 	}
 
-	existing, err := dst.ListConnectionPolicies(ctx, voiceml.V1PageParams{})
+	existing, err := allConnectionPolicies(ctx, dst)
 	if err != nil {
 		return res, fmt.Errorf("list VoiceML connection policies: %w", err)
 	}
-	byName := make(map[string]string, len(existing.ConnectionPolicies))
-	for _, p := range existing.ConnectionPolicies {
+	byName := make(map[string]string, len(existing))
+	for _, p := range existing {
 		byName[deref(p.FriendlyName)] = deref(p.Sid)
 	}
 
@@ -86,7 +126,7 @@ func migrateConnectionPolicies(ctx context.Context, src connPolicySource, dst co
 		}
 		res.Items = append(res.Items, item)
 
-		if newSID != "" {
+		if newSID != "" || opts.DryRun {
 			if err := migrateConnectionPolicyTargets(ctx, src, dst, deref(p.Sid), name, newSID, opts, &res); err != nil {
 				return res, err
 			}
@@ -98,19 +138,27 @@ func migrateConnectionPolicies(ctx context.Context, src connPolicySource, dst co
 
 // migrateConnectionPolicyTargets copies the Targets of one Twilio connection
 // policy into the corresponding VoiceML policy (voicemlPolicySid). Idempotent
-// by SIP URI target string.
+// by SIP URI target string. When voicemlPolicySid is empty on a dry-run (a new
+// policy), targets are planned from source without reading destination targets.
 func migrateConnectionPolicyTargets(ctx context.Context, src connPolicySource, dst connPolicyDest, twilioPolicySid, policyLabel, voicemlPolicySid string, opts Options, res *Result) error {
 	targets, err := src.ListConnectionPolicyTarget(twilioPolicySid, &twvoice.ListConnectionPolicyTargetParams{})
 	if err != nil {
 		return fmt.Errorf("list Twilio connection policy targets for %s: %w", policyLabel, err)
 	}
-	existing, err := dst.ListConnectionPolicyTargets(ctx, voicemlPolicySid, voiceml.V1PageParams{})
-	if err != nil {
-		return fmt.Errorf("list VoiceML connection policy targets: %w", err)
+
+	if voicemlPolicySid == "" && !opts.DryRun {
+		return nil
 	}
-	have := make(map[string]bool, len(existing.Targets))
-	for _, t := range existing.Targets {
-		have[deref(t.Target)] = true
+
+	have := make(map[string]bool)
+	if voicemlPolicySid != "" {
+		existing, err := allConnectionPolicyTargets(ctx, dst, voicemlPolicySid)
+		if err != nil {
+			return fmt.Errorf("list VoiceML connection policy targets for %s: %w", policyLabel, err)
+		}
+		for _, t := range existing {
+			have[deref(t.Target)] = true
+		}
 	}
 
 	for _, t := range targets {
@@ -130,14 +178,8 @@ func migrateConnectionPolicyTargets(ctx context.Context, src connPolicySource, d
 				FriendlyName: t.FriendlyName,
 				Enabled:      t.Enabled,
 			}
-			if t.Priority > 0 {
-				pr := t.Priority
-				params.Priority = &pr
-			}
-			if t.Weight > 0 {
-				w := t.Weight
-				params.Weight = &w
-			}
+			params.Priority = &t.Priority
+			params.Weight = &t.Weight
 			if _, cErr := dst.CreateConnectionPolicyTarget(ctx, voicemlPolicySid, params); cErr != nil {
 				res.Items = append(res.Items, ItemResult{ID: id, Status: StatusFailed, Detail: cErr.Error()})
 			} else {
