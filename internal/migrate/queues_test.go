@@ -82,6 +82,67 @@ func TestMigrateQueues(t *testing.T) {
 	}
 }
 
+func TestMigrateQueues_SharedFriendlyNames(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing []voiceml.Queue
+		dryRun   bool
+	}{
+		{name: "live run fails both without creating"},
+		{name: "dry run fails both instead of planning", dryRun: true},
+		{name: "rerun fails both even when one is already on VoiceML", existing: []voiceml.Queue{{FriendlyName: strp("Twin")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fakeQueueSource{queues: []twapi.ApiV2010Queue{
+				{FriendlyName: strp("Twin"), MaxSize: 10},
+				{FriendlyName: strp("Twin"), MaxSize: 20},
+			}}
+			dst := &fakeQueueDest{existing: tc.existing}
+
+			res, err := migrateQueues(context.Background(), src, dst, Options{DryRun: tc.dryRun})
+			if err != nil {
+				t.Fatalf("migrate: %v", err)
+			}
+			if len(res.Items) != 2 || res.Count(StatusFailed) != 2 || res.Count(StatusSkipped) != 0 || res.Count(StatusPlanned) != 0 {
+				t.Fatalf("expected both duplicates to fail, got %+v", res.Items)
+			}
+			for i, item := range res.Items {
+				if item.ID != "Twin" || item.Status != StatusFailed || item.Detail != sharedNameDetail {
+					t.Errorf("item[%d] = %+v, want failed Twin with shared-name detail", i, item)
+				}
+			}
+			if len(dst.created) != 0 {
+				t.Errorf("duplicate-named queues must never be created: %+v", dst.created)
+			}
+		})
+	}
+}
+
+func TestMigrateQueues_UniqueNamesUnaffectedBySharedCheck(t *testing.T) {
+	src := fakeQueueSource{queues: []twapi.ApiV2010Queue{
+		{FriendlyName: strp("New"), MaxSize: 25},
+		{FriendlyName: strp("Existing")},
+	}}
+	dst := &fakeQueueDest{existing: []voiceml.Queue{{FriendlyName: strp("Existing")}}}
+
+	res, err := migrateQueues(context.Background(), src, dst, Options{})
+	if err != nil {
+		t.Fatalf("live migrate: %v", err)
+	}
+	if res.Count(StatusCreated) != 1 || res.Count(StatusSkipped) != 1 || res.HasFailures() || len(dst.created) != 1 {
+		t.Errorf("live unique names: %+v created=%+v", res.Items, dst.created)
+	}
+
+	dryDst := &fakeQueueDest{existing: []voiceml.Queue{{FriendlyName: strp("Existing")}}}
+	dryRes, err := migrateQueues(context.Background(), src, dryDst, Options{DryRun: true})
+	if err != nil {
+		t.Fatalf("dry migrate: %v", err)
+	}
+	if dryRes.Count(StatusPlanned) != 1 || dryRes.Count(StatusSkipped) != 1 || dryRes.HasFailures() || len(dryDst.created) != 0 {
+		t.Errorf("dry unique names: %+v created=%+v", dryRes.Items, dryDst.created)
+	}
+}
+
 func TestMigrateQueues_MaxSizeDefaultOmitted(t *testing.T) {
 	src := fakeQueueSource{queues: []twapi.ApiV2010Queue{
 		{FriendlyName: strp("DefaultMax"), MaxSize: 0},

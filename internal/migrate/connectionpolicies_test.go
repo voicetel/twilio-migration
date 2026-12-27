@@ -44,12 +44,15 @@ type fakeConnPolicyDest struct {
 	targetPages map[string]map[string]v1FakePage[voiceml.VoiceV1ConnectionPolicyTarget]
 	targetCtx   *v1PageScript[voiceml.VoiceV1ConnectionPolicyTarget]
 
+	existingTargets         []voiceml.VoiceV1ConnectionPolicyTarget
 	created                 []string
 	createdTargets          []voiceml.CreateVoiceV1ConnectionPolicyTargetParams
 	createdTargetPolicySIDs []string
 	listTargetSIDs          []string
 	emptySidOnCreate        bool
 	createReturnsNoSid      bool
+	targetCreateCalls       int
+	failTargetCreateAt      int
 
 	listErr, createErr, listTargetErr, createTargetErr error
 }
@@ -109,15 +112,20 @@ func (f *fakeConnPolicyDest) ListConnectionPolicyTargets(_ context.Context, sid 
 	if f.listTargetErr != nil {
 		return nil, f.listTargetErr
 	}
-	return &voiceml.VoiceV1ConnectionPolicyTargetList{}, nil
+	return &voiceml.VoiceV1ConnectionPolicyTargetList{Targets: f.existingTargets}, nil
 }
 
 func (f *fakeConnPolicyDest) CreateConnectionPolicyTarget(_ context.Context, sid string, p voiceml.CreateVoiceV1ConnectionPolicyTargetParams) (*voiceml.VoiceV1ConnectionPolicyTarget, error) {
+	f.targetCreateCalls++
+	if f.failTargetCreateAt > 0 && f.targetCreateCalls == f.failTargetCreateAt {
+		return nil, errors.New("scripted target create failure")
+	}
 	if f.createTargetErr != nil {
 		return nil, f.createTargetErr
 	}
 	f.createdTargetPolicySIDs = append(f.createdTargetPolicySIDs, sid)
 	f.createdTargets = append(f.createdTargets, p)
+	f.existingTargets = append(f.existingTargets, voiceml.VoiceV1ConnectionPolicyTarget{Target: &p.Target})
 	return &voiceml.VoiceV1ConnectionPolicyTarget{Target: &p.Target}, nil
 }
 
@@ -783,5 +791,147 @@ func TestMigrateConnectionPolicyTargets_AlwaysSendsPriorityAndWeight(t *testing.
 	// Pointers must not alias a single reused variable across iterations.
 	if dst.createdTargets[0].Priority == dst.createdTargets[1].Priority {
 		t.Errorf("targets share the same Priority pointer")
+	}
+}
+
+func TestMigrateConnectionPolicyTargets_TargetURICount(t *testing.T) {
+	const uri = "sip:shared@example.com"
+	twoTargets := []twvoice.VoiceV1ConnectionPolicyTarget{
+		{Target: strp(uri), FriendlyName: strp("first"), Priority: 1, Weight: 9, Enabled: boolp(true)},
+		{Target: strp(uri), FriendlyName: strp("second"), Priority: 7, Weight: 3, Enabled: boolp(false)},
+	}
+	existingOne := map[string]map[string]v1FakePage[voiceml.VoiceV1ConnectionPolicyTarget]{
+		"NYnew": {"first": {items: []voiceml.VoiceV1ConnectionPolicyTarget{{Target: strp(uri)}}}},
+	}
+
+	t.Run("one on destination and two in source skips one and creates excess with second target fields", func(t *testing.T) {
+		src := &fakeConnPolicySource{targets: map[string][]twvoice.VoiceV1ConnectionPolicyTarget{"NY1": twoTargets}}
+		dst := &fakeConnPolicyDest{targetPages: existingOne}
+		res := &Result{}
+
+		if err := migrateConnectionPolicyTargets(context.Background(), src, dst, "NY1", "Primary", "NYnew", Options{}, res); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		wantSkip := ItemResult{ID: "target " + uri + " (Primary)", Status: StatusSkipped, Detail: "already present on VoiceML"}
+		if len(res.Items) != 2 || res.Items[0] != wantSkip || res.Items[1].Status != StatusCreated {
+			t.Fatalf("expected 1 skipped and 1 created, got %+v", res.Items)
+		}
+		if len(dst.createdTargets) != 1 {
+			t.Fatalf("expected 1 target create, got %+v", dst.createdTargets)
+		}
+		p := dst.createdTargets[0]
+		if p.Target != uri || p.FriendlyName == nil || *p.FriendlyName != "second" ||
+			p.Priority == nil || *p.Priority != 7 || p.Weight == nil || *p.Weight != 3 ||
+			p.Enabled == nil || *p.Enabled {
+			t.Errorf("created params must come from second source target, got %+v", p)
+		}
+	})
+
+	t.Run("dry run of same skips one and plans one without creating", func(t *testing.T) {
+		src := &fakeConnPolicySource{targets: map[string][]twvoice.VoiceV1ConnectionPolicyTarget{"NY1": twoTargets}}
+		dst := &fakeConnPolicyDest{targetPages: existingOne}
+		res := &Result{}
+
+		if err := migrateConnectionPolicyTargets(context.Background(), src, dst, "NY1", "Primary", "NYnew", Options{DryRun: true}, res); err != nil {
+			t.Fatalf("dry-run migrate: %v", err)
+		}
+		if res.Count(StatusSkipped) != 1 || res.Count(StatusPlanned) != 1 || res.Count(StatusCreated) != 0 || len(dst.createdTargets) != 0 {
+			t.Errorf("expected 1 skipped and 1 planned with no creates, got %+v", res.Items)
+		}
+	})
+
+	t.Run("dry run plans every excess copy without consuming counts for excess", func(t *testing.T) {
+		src := &fakeConnPolicySource{targets: map[string][]twvoice.VoiceV1ConnectionPolicyTarget{"NY1": append(append([]twvoice.VoiceV1ConnectionPolicyTarget{}, twoTargets...), twoTargets[0])}}
+		dst := &fakeConnPolicyDest{targetPages: existingOne}
+		res := &Result{}
+
+		if err := migrateConnectionPolicyTargets(context.Background(), src, dst, "NY1", "Primary", "NYnew", Options{DryRun: true}, res); err != nil {
+			t.Fatalf("dry-run migrate: %v", err)
+		}
+		if res.Count(StatusSkipped) != 1 || res.Count(StatusPlanned) != 2 || len(dst.createdTargets) != 0 {
+			t.Errorf("expected 1 skipped and 2 planned with no creates, got %+v", res.Items)
+		}
+	})
+
+	t.Run("none on destination and two in source creates both", func(t *testing.T) {
+		src := &fakeConnPolicySource{targets: map[string][]twvoice.VoiceV1ConnectionPolicyTarget{"NY1": twoTargets}}
+		dst := &fakeConnPolicyDest{}
+		res := &Result{}
+
+		if err := migrateConnectionPolicyTargets(context.Background(), src, dst, "NY1", "Primary", "NYnew", Options{}, res); err != nil {
+			t.Fatalf("migrate: %v", err)
+		}
+		if res.Count(StatusCreated) != 2 || len(dst.createdTargets) != 2 || res.HasFailures() {
+			t.Errorf("expected both created, got %+v", res.Items)
+		}
+	})
+}
+
+func TestMigrateConnectionPolicyTargets_PartialFailureConvergesOnNextRun(t *testing.T) {
+	const uri = "sip:retry@example.com"
+	src := &fakeConnPolicySource{targets: map[string][]twvoice.VoiceV1ConnectionPolicyTarget{"NY1": {
+		{Target: strp(uri), Priority: 1, Weight: 10},
+		{Target: strp(uri), Priority: 2, Weight: 20},
+	}}}
+
+	for _, failAt := range []int{1, 2} {
+		t.Run(fmt.Sprintf("create call %d fails once", failAt), func(t *testing.T) {
+			dst := &fakeConnPolicyDest{failTargetCreateAt: failAt}
+
+			first := &Result{}
+			if err := migrateConnectionPolicyTargets(context.Background(), src, dst, "NY1", "Primary", "NYnew", Options{}, first); err != nil {
+				t.Fatalf("first run: %v", err)
+			}
+			if first.Count(StatusCreated) != 1 || first.Count(StatusFailed) != 1 || len(dst.existingTargets) != 1 {
+				t.Fatalf("first run expected 1 created and 1 failed with 1 persisted target, got %+v", first.Items)
+			}
+
+			dst.failTargetCreateAt = 0
+			second := &Result{}
+			if err := migrateConnectionPolicyTargets(context.Background(), src, dst, "NY1", "Primary", "NYnew", Options{}, second); err != nil {
+				t.Fatalf("second run: %v", err)
+			}
+			if second.Count(StatusSkipped) != 1 || second.Count(StatusCreated) != 1 || second.HasFailures() || len(dst.existingTargets) != 2 {
+				t.Fatalf("second run expected only missing target created, got %+v", second.Items)
+			}
+
+			third := &Result{}
+			if err := migrateConnectionPolicyTargets(context.Background(), src, dst, "NY1", "Primary", "NYnew", Options{}, third); err != nil {
+				t.Fatalf("third run: %v", err)
+			}
+			if third.Count(StatusSkipped) != 2 || len(dst.existingTargets) != 2 {
+				t.Errorf("third run should skip everything, got %+v", third.Items)
+			}
+		})
+	}
+}
+
+func TestMigrateConnectionPolicyTargets_EmptyURILeavesCountsUntouched(t *testing.T) {
+	const uri = "sip:counted@example.com"
+	src := &fakeConnPolicySource{targets: map[string][]twvoice.VoiceV1ConnectionPolicyTarget{"NY1": {
+		{Target: strp(uri), Priority: 1},
+		{Target: nil},
+		{Target: strp(""), Priority: 5},
+		{Target: strp(uri), Priority: 2},
+	}}}
+	dst := &fakeConnPolicyDest{existingTargets: []voiceml.VoiceV1ConnectionPolicyTarget{
+		{Target: nil},
+		{Target: strp(uri)},
+	}}
+	res := &Result{}
+
+	if err := migrateConnectionPolicyTargets(context.Background(), src, dst, "NY1", "Primary", "NYnew", Options{}, res); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if res.Count(StatusSkipped) != 1 || res.Count(StatusFailed) != 2 || res.Count(StatusCreated) != 1 {
+		t.Fatalf("unexpected statuses: %+v", res.Items)
+	}
+	for _, i := range []int{1, 2} {
+		if res.Items[i].Status != StatusFailed || res.Items[i].Detail != "source target has no target URI" {
+			t.Errorf("item[%d] = %+v, want empty-URI failure", i, res.Items[i])
+		}
+	}
+	if len(dst.createdTargets) != 1 || dst.createdTargets[0].Priority == nil || *dst.createdTargets[0].Priority != 2 {
+		t.Errorf("expected only the second valid target created, got %+v", dst.createdTargets)
 	}
 }
